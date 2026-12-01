@@ -130,6 +130,18 @@ Only `X/data` is rewritten: row scaling and `log1p` do not change sparsity, so
 
 ## Stage 3 — BANKSY PCA, Harmony, neighbours, UMAP, leiden
 
+Two routes, same stage and same outputs. Pick one per cohort.
+
+```
+stage3_cluster_cpu.py          PCA -> leiden, all CPU, one job
+stage3_cluster_gpu.py          PCA -> leiden, all GPU, one job (--solver linop_gpu)
+stage3_cluster_cpu_subset.py   same, with --subset_indices for the subclustering loop
+```
+
+They are NOT interchangeable run for run: the GPU solvers work in float32,
+while the CPU route accepts `--fp64` for double-precision PROPACK. Embeddings
+differ in the last digits and leiden labels can differ at cluster boundaries.
+
 ```
 sc_dask_pipeline_post_pca_multisolver_zarr_h5ad_v2_subset.py
     --input_dir   <RAW>            parent of stacked.zarr
@@ -172,27 +184,7 @@ is ~20k features. The `--nbr_genes {hvg, all, file}` option exists only in
 
 ---
 
-## Stage 4 — re-cluster on GPU (optional)
-
-```
-sc_dask_pipeline_post_pca_linop_zarr_h5ad_v2_rapids.py
-    --output_dir <OBJ>              reads obsm/X_pca from here
-    --save_dir   <OBJ>_rapids
-    --leiden_resolution <r>  --leiden_graph umap
-    [--no_harmony]
-```
-
-Reuses the existing `X_pca`, so the expensive PCA is not recomputed — only
-Harmony, neighbours, UMAP and leiden. Minutes rather than hours.
-
-**Do not add `--resume` when using `--no_harmony`.** If the input already holds
-an `X_pca_harmony`, the resume branch wins over the `--no_harmony` branch and
-the run silently uses the corrected embedding, making the control meaningless
-while appearing to succeed.
-
----
-
-## Stage 5 — downstream
+## Stage 4 — downstream
 
 ```
 submit_downstream_all.sbatch <OBJECT_STEM> [CLUSTER_KEY] [RAPIDS_SFX]
@@ -207,6 +199,32 @@ assignment, density grid, pseudobulk DEG. Expects `<STEM>/stacked.zarr` and
 HVG selection only annotates `var.highly_variable` and picks the PCA feature
 set; it never subsets the object. So a marker gene outside the HVG set is scored
 normally — but had no influence on the clustering.
+
+---
+
+## Legacy: post-PCA only on GPU
+
+`_legacy_postpca_gpu_rapids.py` reads an existing `obsm/X_pca` and runs only
+Harmony, neighbours, UMAP and leiden on it. Earlier versions of this document
+listed it as "Stage 4 — re-cluster on GPU", which was wrong twice over: it is
+not a separate stage, and it does not re-cluster anything that stage 3 did not
+already do. It exists because the GPU clustering stack and the BANKSY PCA
+solver used to live in different scripts, so the GPU route needed two jobs.
+`stage3_cluster_gpu.py` does both in one. Keep this only to reproduce runs that
+used the two-job route.
+
+```
+_legacy_postpca_gpu_rapids.py
+    --output_dir <OBJ>              reads obsm/X_pca from here
+    --save_dir   <OBJ>_rapids
+    --leiden_resolution <r>  --leiden_graph umap
+    [--no_harmony]
+```
+
+**Do not add `--resume` when using `--no_harmony`.** If the input already holds
+an `X_pca_harmony`, the resume branch wins over the `--no_harmony` branch and
+the run silently uses the corrected embedding, making the control meaningless
+while appearing to succeed.
 
 ---
 
@@ -274,31 +292,31 @@ makes samples non-comparable, and the script warns when it does so.
 
 ## Where the scripts live
 
-Present in this directory:
+```
+stage1_merge_10x_to_zarr.py      stage 1
+stage2_normalize_zarr.py         stage 2
+stage3_cluster_cpu.py            stage 3, CPU route
+stage3_cluster_gpu.py            stage 3, GPU route
+stage3_cluster_cpu_subset.py     stage 3, subclustering loop
+banksy_pca_asym.py               run_banksy_pca, the solver
+banksy_pca_multi.py              build_W_block, prepare_multi*
+_legacy_postpca_gpu_rapids.py    superseded by stage3_cluster_gpu.py
+```
+
+Not here yet:
 
 ```
-banksy_pca_asym.py                                      run_pca_asymmetric, the solver
-banksy_pca_multi.py                                     build_W_block, prepare_multi*
-merge_10x_to_zarr_streaming.py                          stage 1
-verify_merge_10x_zarr.py                                stage 1 verification
-normalize_merged_zarr.py                                stage 2
-sc_dask_pipeline_post_pca_multisolver_zarr_h5ad_v2_subset.py   stage 3
-```
-
-Not yet copied here — currently under `spatial_omics_crc/scripts/`:
-
-```
-sc_dask_pipeline_post_pca_linop_zarr_h5ad_v2_rapids.py  stage 4
-submit_downstream_all.sbatch                            stage 5
-run_single_sample_banksy_asym.py                        single-sample shortcut
-build_celltype_indices_h5ad.py                          subclustering
-pipeline_h5ad/build_epi_after_qc_indices.py             subclustering
+verify_merge_10x_zarr.py         stage 1 verification; referenced above but
+                                 not present in this directory
+submit_downstream_all.sbatch     stage 4
+build_celltype_indices_h5ad.py   subclustering helper
+build_epi_after_qc_indices.py    subclustering helper
 ```
 
 `banksy_pca_asym.py` is treated as a package: pre- and post-processing belongs
-in the calling script, not inside `run_pca_asymmetric`. `kmax` is fixed at
-`10*k` there, which is why precision rather than iteration count is the lever
-for convergence failures.
+in the calling script, not inside `run_banksy_pca`. `kmax` is fixed at `10*k`
+there, which is why precision rather than iteration count is the lever for
+convergence failures.
 
 ---
 
