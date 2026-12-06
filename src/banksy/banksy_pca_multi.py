@@ -167,10 +167,12 @@ def _build_W_from_sorted_fast(adata, batch_key, num_neighbours, nbr_weight_decay
 
     spatial = np.asarray(adata.obsm['spatial'])
 
-    # Pre-allocate final CSR arrays once — nnz = n_total * k is exact
+    # Pre-allocate final CSR arrays once — nnz = n_total * k is exact.
+    # idx_dtype matches ptr_dtype: when total_nnz >= 2**31-1 scipy would
+    # silently upcast a narrower indices array to match indptr, doubling RAM.
     total_nnz = n_total * k
-    ptr_dtype = np.int64 if total_nnz  >= np.iinfo(np.int32).max else np.int32
-    idx_dtype = np.int64 if n_total    >= np.iinfo(np.int32).max else np.int32
+    ptr_dtype = np.int64 if total_nnz >= np.iinfo(np.int32).max else np.int32
+    idx_dtype = ptr_dtype
 
     indptr  = np.arange(0, total_nnz + 1, k, dtype=ptr_dtype)
     indices = np.empty(total_nnz, dtype=idx_dtype)
@@ -481,7 +483,9 @@ def prepare_multi_adata(adata, target_sum=None,
 
     print(f"Building spatial graph (k={num_neighbours}, "
           f"decay={nbr_weight_decay}) ...", flush=True)
-    W_block = _build_W_from_sorted(adata, batch_key, num_neighbours, nbr_weight_decay)
+    W_block = build_W_block(adata, batch_key=batch_key,
+                            num_neighbours=num_neighbours,
+                            nbr_weight_decay=nbr_weight_decay)
 
     if n_hvg is not None:
         print(f"\nSelecting {n_hvg} HVGs (batch_key='{batch_key}') ...", flush=True)
