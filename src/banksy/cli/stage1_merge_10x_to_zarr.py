@@ -25,7 +25,7 @@ banksy_pca_multi.build_W_block's block_diag valid downstream.
 
 WHAT IT WRITES  (anndata zarr v2, readable with anndata.io.read_elem)
     stacked.zarr/X             CSR raw counts, float32, int64 indices
-    stacked.zarr/obs           cells.csv.gz columns + 'sample'
+    stacked.zarr/obs           cells metadata columns + 'sample'
     stacked.zarr/var           gene names
     stacked.zarr/obsm/spatial  x_centroid, y_centroid
     samples.txt, merge_summary.csv
@@ -40,6 +40,12 @@ samples non-comparable.
 int64 indices are kept deliberately: one Atera sample alone is 2.23e9
 nonzeros, already past the int32 max of 2,147,483,647, so a merged store
 cannot use int32.
+
+CELL METADATA FORMAT
+Per-sample cell metadata is read from either cells.csv.gz or cells.parquet,
+whichever is present (parquet takes priority when both exist). Both must
+contain cell_id as a column (not necessarily the index). Memory footprint is
+identical -- only obs metadata is loaded, never the expression matrix.
 
 Usage (CLI):
     python merge_10x_to_zarr_streaming.py \
@@ -86,6 +92,35 @@ def decode(a):
                      for x in a], dtype=object)
 
 
+def _read_cells_df(sample_dir, sample_name):
+    """Read cells metadata from cells.parquet or cells.csv.gz (parquet first).
+
+    Returns a DataFrame indexed by cell_id. Memory footprint is small --
+    only obs metadata, never the expression matrix.
+    """
+    parquet = os.path.join(sample_dir, 'cells.parquet')
+    csv_gz  = os.path.join(sample_dir, 'cells.csv.gz')
+    if os.path.isfile(parquet):
+        df = pd.read_parquet(parquet)
+    elif os.path.isfile(csv_gz):
+        df = pd.read_csv(csv_gz, compression='gzip')
+    else:
+        raise FileNotFoundError(
+            f"{sample_name}: neither cells.parquet nor cells.csv.gz found "
+            f"in {sample_dir}")
+    if 'cell_id' not in df.columns:
+        raise ValueError(
+            f"{sample_name}: cells file has no 'cell_id' column "
+            f"(columns: {df.columns.tolist()})")
+    return df.set_index('cell_id')
+
+
+def _cells_file_exists(sample_dir):
+    """Return True if at least one of the two supported metadata files exists."""
+    return (os.path.isfile(os.path.join(sample_dir, 'cells.parquet')) or
+            os.path.isfile(os.path.join(sample_dir, 'cells.csv.gz')))
+
+
 def h5_group(f):
     """10x writes the matrix under a single top-level group ('matrix')."""
     keys = list(f.keys())
@@ -129,7 +164,8 @@ def merge_10x_to_zarr(
     ----------
     sample_root : str
         Directory containing per-sample 10x bundles. Each sample is a
-        subdirectory with cell_feature_matrix.h5 and cells.csv.gz inside.
+        subdirectory with cell_feature_matrix.h5 and either cells.parquet
+        or cells.csv.gz inside (parquet takes priority when both exist).
     samples : list[str] or 'all'
         Sample subdirectory names in the order they should appear in output.
         Pass 'all' to autodiscover from sample_root.
@@ -174,10 +210,12 @@ def merge_10x_to_zarr(
     meta, ref = {}, None
     for s in samples:
         h5 = f"{sample_root}/{s}/cell_feature_matrix.h5"
-        cells_csv = f"{sample_root}/{s}/cells.csv.gz"
-        for f_ in (h5, cells_csv):
-            if not os.path.isfile(f_):
-                raise FileNotFoundError(f"Missing required file: {f_}")
+        if not os.path.isfile(h5):
+            raise FileNotFoundError(f"Missing required file: {h5}")
+        if not _cells_file_exists(f"{sample_root}/{s}"):
+            raise FileNotFoundError(
+                f"{s}: neither cells.parquet nor cells.csv.gz found "
+                f"in {sample_root}/{s}")
         m = scan_sample(h5)
         meta[s] = m
         log(f"  {s:<28} {m['n_cells']:>10,} cells  "
@@ -281,13 +319,11 @@ def merge_10x_to_zarr(
         sample_slices.append((obs_offset, obs_offset + m['n_cells']))
         obs_offset += m['n_cells']
 
-        cdf = pd.read_csv(f"{sample_root}/{s}/cells.csv.gz",
-                          compression='gzip')
-        cdf = cdf.set_index('cell_id')
+        cdf = _read_cells_df(f"{sample_root}/{s}", s)
         cdf = cdf.reindex(barcodes)
         if cdf.isnull().all(axis=1).any():
             raise ValueError(
-                f"{s} has barcodes absent from cells.csv.gz")
+                f"{s} has barcodes absent from cells metadata file")
         cdf['sample'] = s
         cdf.index = pd.Index(
             [f"{bc}{index_unique}{s}" for bc in barcodes])
