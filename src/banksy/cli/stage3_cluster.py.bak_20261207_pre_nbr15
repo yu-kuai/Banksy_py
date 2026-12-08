@@ -1,0 +1,841 @@
+"""
+stage3_cluster.py  —  unified BANKSY PCA → Leiden pipeline
+
+Replaces stage3_cluster_cpu.py, stage3_cluster_gpu.py, and
+stage3_cluster_cpu_subset.py.  Select the backend with --device cpu|gpu.
+Subset cells (after full-cohort W build) with --subset_indices.
+
+Phases
+------
+  0  (--subset_indices only) write output_dir/stacked.zarr with subset cells
+  1  load stacked.zarr  (X only when needed; obs/var/spatial always)
+  2  build W + run_banksy_pca → stacked.zarr/obsm/X_pca
+  3  Harmony  (harmonypy on CPU; rsc on GPU)
+  4  Neighbors  (scanpy on CPU; rsc on GPU)
+       --leiden_graph umap  → only the UMAP graph is built (default)
+       --leiden_graph cluster → both graphs built, Leiden uses cluster graph
+  5  UMAP
+  6  Leiden → stacked.zarr/obs/leiden
+  7  Plots (PNG + SVG)
+
+Fixes vs the three scripts this replaces
+-----------------------------------------
+  * input_zarr passed to run_banksy_pca for sparse_cov_gpu solvers (was missing
+    → crash)
+  * rmm pool_allocator re-enabled after PCA on GPU path (PCA resets it to False
+    via banksy_pca_asym; Harmony/UMAP OOM without the pool)
+  * --resume propagated correctly to all phases (Phases 3-6 were hardcoded
+    False in stage3_cluster_gpu.py)
+  * X never loaded for sparse_cov_gpu (it streams via input_zarr)
+  * X stays float32 for GPU solvers; fp64 only on CPU where PROPACK needs it
+  * neighbors_cluster graph skipped when --leiden_graph umap (was always built)
+  * W saved only with explicit --save_w (build is now ~30-60s; default skip)
+  * _build_W_from_sorted_fast is the default (fast=True in build_W_block)
+
+Usage
+-----
+  python stage3_cluster.py \\
+      --device gpu \\
+      --output_dir /path/to/merged_normalised \\
+      --solver sparse_cov_gpu_1pass \\
+      --lambda_val 0.2
+
+  python stage3_cluster.py \\
+      --device cpu \\
+      --output_dir /path/to/merged_normalised \\
+      --solver linop_cpu \\
+      --lambda_val 0.2 --fp32
+
+  python stage3_cluster.py \\
+      --device cpu \\
+      --output_dir /path/to/subset_run \\
+      --input_dir  /path/to/merged_normalised \\
+      --subset_indices /path/to/epi_indices.npy \\
+      --solver linop_cpu --lambda_val 0.2
+"""
+
+import argparse
+import gc
+import json
+import os
+import sys
+import time
+from datetime import datetime
+
+import numpy as np
+import pandas as pd
+import scipy.sparse as sp
+import matplotlib
+matplotlib.use('Agg')
+import matplotlib.pyplot as plt
+plt.rcParams['svg.fonttype'] = 'none'
+import anndata as ad
+import scanpy as sc
+import zarr
+from anndata._io.specs import read_elem, write_elem
+
+pd.options.mode.string_storage = "python"
+pd.options.future.infer_string = False
+
+_SCRIPTS_DIR = os.path.join(os.path.dirname(__file__), "..")
+sys.path.insert(0, os.path.abspath(_SCRIPTS_DIR))
+
+from banksy_pca_multi import get_sorted_idx, build_W_block
+from banksy_pca_asym import run_banksy_pca
+
+_GPU_SOLVERS = {'linop_gpu', 'dask_gpu', 'sparse_cov_gpu', 'sparse_cov_gpu_1pass'}
+_ZARR_STREAM_SOLVERS = {'sparse_cov_gpu', 'sparse_cov_gpu_1pass',
+                         'sparse_cov_cpu', 'dask_cpu'}
+
+
+def _fmt(s):
+    s = int(s)
+    h, r = divmod(s, 3600); m, s = divmod(r, 60)
+    return f"{h}h {m:02d}m {s:02d}s" if h else f"{m:02d}m {s:02d}s"
+
+
+def _write_zarr(zarr_path, key, value):
+    z = zarr.open_group(zarr_path, mode='a', zarr_format=2)
+    # anndata >= 0.13 rejects '/' in keys ("Forward slashes are not allowed");
+    # older anndata created the parent groups implicitly. Resolve the parent
+    # group here so 'obsm/X_pca' etc. work on both.
+    parent, _, leaf = key.rpartition('/')
+    if parent:
+        z = z.require_group(parent)
+    write_elem(z, leaf, value)
+    print(f"  → stacked.zarr/{key}")
+
+
+def _fix_obs_dtypes(df):
+    for col in df.columns:
+        if hasattr(df[col], 'array') and isinstance(
+                df[col].array, pd.arrays.ArrowStringArray):
+            df[col] = df[col].astype(str)
+    if hasattr(df.index, 'dtype') and str(df.index.dtype) in ('string',
+                                                                'large_string'):
+        df.index = df.index.astype(str)
+    return df
+
+
+def _rss_mb():
+    try:
+        return int(open('/proc/self/status').read()
+                   .split('VmRSS:')[1].split()[0]) // 1024
+    except Exception:
+        return -1
+
+
+# ── GPU helpers (imported lazily so CPU path works without RAPIDS) ────────────
+
+def _gpu_imports():
+    import cupy as cp
+    import rapids_singlecell as rsc
+    import rmm
+    from rmm.allocators.cupy import rmm_cupy_allocator
+    return cp, rsc, rmm, rmm_cupy_allocator
+
+
+def _seed_kw(fn, seed=42):
+    """Seed kwarg the installed rapids_singlecell function accepts.
+
+    rsc <= 0.15 takes ``random_state``; newer releases moved several functions
+    to ``rng`` (legacy ``random_state`` may or may not still be accepted).
+    """
+    import inspect
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return {'random_state': seed}
+    if 'random_state' in params:
+        return {'random_state': seed}
+    if 'rng' in params:
+        return {'rng': seed}
+    return {'random_state': seed}
+
+
+def _harmony_gpu_kwargs(rsc, args, harmony_cols):
+    """Build rsc.pp.harmony_integrate kwargs for old (<=0.15, Harmony1 only,
+    float64 default) and new (>=0.18, flavor=harmony2|harmony1, float32
+    default) rapids_singlecell. With all --harmony_* flags at 'auto'/None on
+    an old rsc, the call is identical to the pre-Harmony2 version of this
+    script. Returns (kwargs, resolved-info dict)."""
+    import inspect
+    fn = rsc.pp.harmony_integrate
+    params = inspect.signature(fn).parameters
+    has_flavor = 'flavor' in params
+    flavor = args.harmony_flavor
+    if flavor == 'auto':
+        flavor = 'harmony2' if has_flavor else 'harmony1'
+    if flavor == 'harmony2' and not has_flavor:
+        sys.exit(f"ERROR: --harmony_flavor harmony2 needs rapids_singlecell "
+                 f">= 0.18 (Harmony2); installed {rsc.__version__} only has "
+                 f"Harmony1. Use --harmony_flavor harmony1 or a newer image.")
+    kw = dict(key=harmony_cols, basis='X_pca', adjusted_basis='X_pca_harmony',
+              max_iter_harmony=20, theta=args.harmony_theta, verbose=True)
+    if has_flavor:
+        kw['flavor'] = flavor
+    if args.harmony_dtype != 'auto':
+        kw['dtype'] = {'float32': np.float32, 'float64': np.float64}[args.harmony_dtype]
+    if args.harmony_n_clusters is not None:
+        kw['n_clusters'] = args.harmony_n_clusters
+    kw.update(_seed_kw(fn, 42))
+    dflt = params['dtype'].default if 'dtype' in params else None
+    info = {'rsc_version': getattr(rsc, '__version__', 'unknown'),
+            'flavor': flavor,
+            'dtype': args.harmony_dtype if args.harmony_dtype != 'auto'
+                     else f"library default ({getattr(dflt, '__name__', dflt)})",
+            'n_clusters': args.harmony_n_clusters or 'library default (min(100, N/30))',
+            'seed_kw': [k for k in ('random_state', 'rng') if k in kw][0]}
+    return kw, info
+
+
+def _to_numpy(a):
+    try:
+        import cupy as cp
+        return cp.asnumpy(a) if isinstance(a, cp.ndarray) else np.asarray(a)
+    except ImportError:
+        return np.asarray(a)
+
+
+def _adata_to_cpu(adata):
+    try:
+        import cupy as cp
+        for k in list(adata.obsm.keys()):
+            if isinstance(adata.obsm[k], cp.ndarray):
+                adata.obsm[k] = cp.asnumpy(adata.obsm[k])
+        for k in list(adata.obsp.keys()):
+            m = adata.obsp[k]
+            if hasattr(m, 'get'):
+                adata.obsp[k] = m.get()
+    except ImportError:
+        pass
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+if __name__ == '__main__':
+    p = argparse.ArgumentParser(
+        formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument('--device', required=True, choices=['cpu', 'gpu'])
+    p.add_argument('-o', '--output_dir', required=True,
+                   help='Destination for all outputs and stacked.zarr writes.')
+    p.add_argument('--input_dir', default=None,
+                   help='Source stacked.zarr when different from --output_dir '
+                        '(e.g. subset runs). Defaults to --output_dir.')
+    p.add_argument('--save_dir', default=None,
+                   help='Where to write plots / params. Defaults to '
+                        '--output_dir.')
+    # W
+    p.add_argument('--num_neighbours', type=int, default=15)
+    p.add_argument('--nbr_weight_decay', default='scaled_gaussian')
+    p.add_argument('--save_w', action='store_true',
+                   help='Save W_block.npz to --output_dir after building '
+                        '(opt-in; build is ~30-60 s so default is skip).')
+    # PCA
+    p.add_argument('--solver', default=None,
+                   choices=['linop_gpu', 'dask_gpu', 'sparse_cov_gpu',
+                            'sparse_cov_gpu_1pass',
+                            'linop_cpu', 'dask_cpu', 'sparse_cov_cpu'],
+                   help='Default: sparse_cov_gpu_1pass for --device gpu, '
+                        'linop_cpu for --device cpu.')
+    p.add_argument('--lambda_val', type=float, default=None,
+                   help='Override lambda. Default: read sample_lambda_vals.csv')
+    p.add_argument('--n_comps', type=int, default=50)
+    p.add_argument('--zscore', default='per_batch',
+                   choices=['global', 'per_batch'])
+    p.add_argument('--fp64', action='store_true', default=True,
+                   help='Cast X to float64 before PCA (default ON for CPU '
+                        'PROPACK convergence). Ignored for GPU solvers '
+                        '(always float32).')
+    p.add_argument('--fp32', dest='fp64', action='store_false',
+                   help='Keep X float32. Needed for 100M+ cell CPU runs.')
+    # Subset (cpu_subset feature)
+    p.add_argument('--subset_indices', default=None,
+                   help='.npy file with row indices to keep. W is built on '
+                        'ALL cells first, then subset applied.')
+    p.add_argument('--n_hvg_self', type=int, default=None,
+                   help='HVGs for self half only (asymmetric BANKSY). '
+                        'None = use all genes.')
+    p.add_argument('--hvg_flavor', default='seurat_v3',
+                   choices=['seurat_v3', 'seurat', 'cell_ranger'])
+    p.add_argument('--hvg_counts_layer', default='counts',
+                   help='Zarr layer with raw counts for seurat_v3 HVG.')
+    # Harmony
+    p.add_argument('--harmony_cols', default='sample')
+    p.add_argument('--no_harmony', action='store_true')
+    p.add_argument('--harmony_theta', type=float, default=2.0)
+    p.add_argument('--harmony_flavor', default='auto',
+                   choices=['auto', 'harmony2', 'harmony1'],
+                   help="GPU only. 'auto': harmony2 if the installed "
+                        "rapids_singlecell has it (>=0.18), else harmony1 "
+                        "(old rsc, call unchanged).")
+    p.add_argument('--harmony_dtype', default='auto',
+                   choices=['auto', 'float32', 'float64'],
+                   help="GPU only. 'auto' = library default (float64 in rsc "
+                        "<=0.15, float32 in >=0.18).")
+    p.add_argument('--harmony_n_clusters', type=int, default=None,
+                   help='GPU only. Default: library default min(100, N/30).')
+    # Neighbors / UMAP / Leiden
+    p.add_argument('--n_neighbors', type=int, default=30)
+    p.add_argument('--metric', default='cosine')
+    p.add_argument('--knn_algorithm', default='brute',
+                   help="GPU only: rsc.pp.neighbors algorithm (brute = exact, "
+                        "rsc default; e.g. cagra / ivfpq / ivfflat / nn_descent "
+                        "are approximate and much faster at ~1e8 cells). "
+                        "Checked against the installed rsc.")
+    p.add_argument('--rmm_managed', action='store_true',
+                   help='GPU only: RMM pool on CUDA managed (unified) memory after '
+                        'PCA, so allocations larger than free VRAM spill to host RAM '
+                        '(needed for the UMAP connectivity graph at ~8e7 cells).')
+    p.add_argument('--min_dist', type=float, default=0.3)
+    p.add_argument('--spread', type=float, default=1.0)
+    p.add_argument('--cluster_n_neighbors', type=int, default=20)
+    p.add_argument('--cluster_metric', default='euclidean')
+    p.add_argument('--cluster_n_pcs', type=int, default=10)
+    p.add_argument('--leiden_resolution', type=float, default=0.6)
+    p.add_argument('--leiden_graph', default='umap',
+                   choices=['umap', 'cluster'],
+                   help="Graph Leiden clusters on. 'umap' (default): reuse "
+                        "the UMAP k-NN graph — no second neighbors build. "
+                        "'cluster': separate k=cluster_n_neighbors graph.")
+    # Resume / output
+    p.add_argument('--resume', action='store_true',
+                   help='Skip phases whose outputs already exist in zarr.')
+    p.add_argument('--save_h5ad', action='store_true',
+                   help='Also write save_dir/stacked.h5ad (OFF by default).')
+    p.add_argument('--h5ad_name', default='stacked.h5ad')
+    args = p.parse_args()
+
+    # Resolve paths & defaults
+    input_dir  = args.input_dir  if args.input_dir  else args.output_dir
+    output_dir = args.output_dir
+    save_dir   = args.save_dir   if args.save_dir   else args.output_dir
+    src_zarr   = f"{input_dir}/stacked.zarr"
+    dst_zarr   = f"{output_dir}/stacked.zarr"
+    os.makedirs(output_dir, exist_ok=True)
+    os.makedirs(save_dir,   exist_ok=True)
+
+    if args.solver is None:
+        args.solver = ('sparse_cov_gpu_1pass' if args.device == 'gpu'
+                       else 'linop_cpu')
+
+    if args.device == 'gpu' and args.solver not in _GPU_SOLVERS:
+        print(f"WARNING: --device gpu but solver={args.solver} is a CPU solver "
+              f"— GPU Harmony/UMAP will still run after PCA.", flush=True)
+
+    use_zarr_stream = args.solver in _ZARR_STREAM_SOLVERS
+    harmony_cols    = [c.strip() for c in args.harmony_cols.split(',')]
+    is_subset_run   = args.subset_indices is not None
+    subset_idx      = (np.load(args.subset_indices) if is_subset_run else None)
+
+    # Read lambda
+    if args.lambda_val is not None:
+        lambda_val = args.lambda_val
+    else:
+        lam_csv = pd.read_csv(f"{input_dir}/sample_lambda_vals.csv")
+        unique_lambdas = lam_csv['lambda'].unique()
+        assert len(unique_lambdas) == 1, \
+            f"Multiple lambdas: {unique_lambdas}. Use --lambda_val."
+        lambda_val = float(unique_lambdas[0])
+
+    params = {"script": "stage3_cluster.py",
+              "timestamp": datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
+              "args": {**vars(args), "lambda_val_resolved": lambda_val,
+                       "input_dir": input_dir, "save_dir": save_dir,
+                       "harmony_cols_resolved": harmony_cols}}
+    with open(f"{save_dir}/params_stage3.json", 'w') as _f:
+        json.dump(params, _f, indent=2)
+    print(f"Saved params_stage3.json  device={args.device}  "
+          f"solver={args.solver}  lambda={lambda_val}", flush=True)
+
+    script_start = time.time()
+
+    # =========================================================================
+    # Phase 0: subset zarr (only if --subset_indices)
+    # =========================================================================
+    if is_subset_run and not os.path.exists(dst_zarr):
+        print(f"\n{'='*60}", flush=True)
+        print("[Phase 0] Writing subset stacked.zarr", flush=True)
+        print(f"{'='*60}", flush=True)
+        t0 = time.time()
+        z_src = zarr.open_group(src_zarr, mode='r', zarr_format=2)
+        X_all = read_elem(z_src['X'])
+        obs_all = read_elem(z_src['obs'])
+        var_all = read_elem(z_src['var'])
+        X_sub = X_all[subset_idx]
+        obs_sub = obs_all.iloc[subset_idx].reset_index(drop=False)
+        spatial_sub = None
+        if 'obsm' in z_src and 'spatial' in z_src['obsm']:
+            spatial_sub = read_elem(z_src['obsm/spatial'])[subset_idx]
+        del X_all, obs_all; gc.collect()
+        zg = zarr.open_group(dst_zarr, mode='w', zarr_format=2)
+        write_elem(zg, 'X',   X_sub)
+        write_elem(zg, 'obs', obs_sub)
+        write_elem(zg, 'var', var_all)
+        if spatial_sub is not None:
+            zg.require_group('obsm')
+            write_elem(zg['obsm'], 'spatial', spatial_sub)
+        # copy counts layer for HVG if present
+        if 'layers' in z_src and args.hvg_counts_layer in z_src['layers']:
+            lyr = read_elem(z_src[f'layers/{args.hvg_counts_layer}'])[subset_idx]
+            zg.require_group('layers')
+            write_elem(zg['layers'], args.hvg_counts_layer, lyr)
+            del lyr
+        del X_sub, obs_sub, spatial_sub; gc.collect()
+        print(f"[Phase 0 complete] {_fmt(time.time()-t0)}  "
+              f"{subset_idx.shape[0]:,} cells → {dst_zarr}", flush=True)
+
+    # =========================================================================
+    # Phase 1: Load stacked.zarr
+    # =========================================================================
+    print(f"\n{'='*60}", flush=True)
+    print("[Phase 1] Loading stacked.zarr", flush=True)
+    print(f"{'='*60}", flush=True)
+    t1 = time.time()
+
+    z_load = zarr.open_group(dst_zarr, mode='r', zarr_format=2)
+    obs_load     = read_elem(z_load['obs'])
+    var_load     = read_elem(z_load['var'])
+    has_spatial  = 'obsm' in z_load and 'spatial' in z_load['obsm']
+    spatial_load = read_elem(z_load['obsm/spatial']) if has_spatial else None
+
+    # For zarr-streaming solvers X never enters RAM; for others load it now.
+    if use_zarr_stream:
+        X_load = sp.csr_matrix((len(obs_load), len(var_load)), dtype=np.float32)
+        print(f"  zarr-stream solver — skipping full X load", flush=True)
+    else:
+        print(f"  Loading X ...", flush=True)
+        X_load = read_elem(z_load['X'])
+    del z_load; gc.collect()
+
+    adata = ad.AnnData(X=X_load, obs=obs_load, var=var_load)
+    del X_load; gc.collect()
+    if spatial_load is not None:
+        adata.obsm['spatial'] = spatial_load
+        del spatial_load; gc.collect()
+
+    if 'sample' not in adata.obs.columns:
+        adata.obs['sample'] = adata.obs_names.str.rsplit('_', n=1).str[-1]
+
+    print(f"  shape={adata.shape}  X.dtype={adata.X.dtype}  "
+          f"RSS={_rss_mb()} MB", flush=True)
+    print(f"[Phase 1 complete] {_fmt(time.time()-t1)}", flush=True)
+
+    # =========================================================================
+    # Phase 2: Build W + PCA
+    # =========================================================================
+    print(f"\n{'='*60}", flush=True)
+    print(f"[Phase 2] Build W + run_banksy_pca({args.solver})  "
+          f"n_comps={args.n_comps}  zscore={args.zscore}  lambda={lambda_val}",
+          flush=True)
+    print(f"{'='*60}", flush=True)
+    t2 = time.time()
+
+    z_check   = zarr.open_group(dst_zarr, mode='r', zarr_format=2)
+    pca_exists = (args.resume and
+                  'obsm' in z_check and 'X_pca' in z_check['obsm'])
+
+    if pca_exists:
+        print(f"  [RESUME] Loading X_pca from zarr", flush=True)
+        X_pca = np.asarray(read_elem(z_check['obsm/X_pca']))
+        obs_meta = read_elem(z_check['obs'])
+        var_meta = read_elem(z_check['var'])
+    else:
+        # Build W on full (or subset) adata
+        t_w = time.time()
+        w_path = f"{output_dir}/W_block.npz"
+        if args.save_w and os.path.exists(w_path):
+            print(f"  Loading W from {w_path} ...", flush=True)
+            W = sp.load_npz(w_path)
+            print(f"  W loaded  ({_fmt(time.time()-t_w)})  "
+                  f"shape={W.shape}  nnz={W.nnz}", flush=True)
+        else:
+            W = build_W_block(adata, batch_key='sample',
+                              num_neighbours=args.num_neighbours,
+                              nbr_weight_decay=args.nbr_weight_decay)
+            print(f"  W built  ({_fmt(time.time()-t_w)})  "
+                  f"shape={W.shape}  nnz={W.nnz}", flush=True)
+            if args.save_w:
+                sp.save_npz(w_path, W, compressed=False)
+                print(f"  W saved → {w_path}", flush=True)
+
+        # Subset W when --subset_indices provided (W was built on all cells
+        # above; now cut to just the subset rows/cols so PCA sees subset × subset)
+        if is_subset_run:
+            W = W[subset_idx][:, subset_idx].tocsr()
+            print(f"  W subset to {W.shape}", flush=True)
+
+        # Dtype prep for X (not needed for zarr-stream solvers)
+        if not use_zarr_stream:
+            import ctypes
+            ctypes.CDLL('libc.so.6').malloc_trim(0); gc.collect()
+            adata.X = adata.X.tocsr()
+            if adata.X.dtype != np.float32:
+                adata.X.data = adata.X.data.astype(np.float32, copy=False)
+            if args.fp64 and args.device == 'cpu':
+                adata.X.data = adata.X.data.astype(np.float64)
+                print(f"  X cast to float64 (--fp64)", flush=True)
+            else:
+                print(f"  X dtype={adata.X.dtype}", flush=True)
+
+        pca_kwargs = dict(
+            lambda_val=lambda_val,
+            n_comps=args.n_comps,
+            zscore=args.zscore,
+            batch_key='sample',
+            solver=args.solver,
+        )
+        if use_zarr_stream:
+            pca_kwargs['input_zarr'] = dst_zarr
+
+        t_pca = time.time()
+        embeddings, ev, evr = run_banksy_pca(adata, W, **pca_kwargs)
+        del W; gc.collect()
+        print(f"  PCA done  ({_fmt(time.time()-t_pca)})  "
+              f"shape={embeddings.shape}", flush=True)
+        print(f"  EVR[0:10]={np.round(evr[:10], 5)}", flush=True)
+
+        X_pca    = embeddings.astype(np.float32)
+        obs_meta = read_elem(zarr.open_group(dst_zarr, mode='r',
+                                             zarr_format=2)['obs'])
+        var_meta = read_elem(zarr.open_group(dst_zarr, mode='r',
+                                             zarr_format=2)['var'])
+
+        _write_zarr(dst_zarr, 'obsm/X_pca', X_pca)
+        _write_zarr(dst_zarr, 'uns/pca', {'variance': ev,
+                                           'variance_ratio': evr})
+        del embeddings; gc.collect()
+
+    print(f"[Phase 2 complete] {_fmt(time.time()-t2)}", flush=True)
+
+    # Re-enable RMM pool on GPU path: run_banksy_pca resets it via
+    # banksy_pca_asym.  Harmony and UMAP allocate/free large blocks
+    # repeatedly and OOM without the pool on a full-cohort run.
+    if args.device == 'gpu':
+        cp, rsc, rmm, rmm_cupy_allocator = _gpu_imports()
+        rmm.reinitialize(managed_memory=args.rmm_managed, pool_allocator=True)
+        cp.cuda.set_allocator(rmm_cupy_allocator)
+        print(f"  RMM pool_allocator=True managed_memory={args.rmm_managed} "
+              "(re-enabled for Harmony/UMAP)", flush=True)
+
+    # Bridge: build adata_umap for downstream phases
+    obs_meta = _fix_obs_dtypes(obs_meta)
+    if 'sample' not in obs_meta.columns:
+        obs_meta['sample'] = obs_meta.index.str.rsplit('_', n=1).str[-1]
+    adata_umap = ad.AnnData(obs=obs_meta, var=var_meta)
+    adata_umap.obsm['X_pca'] = X_pca
+    # pca uns may be in zarr already; load if resuming
+    z_tmp = zarr.open_group(dst_zarr, mode='r', zarr_format=2)
+    if 'uns' in z_tmp and 'pca' in z_tmp['uns']:
+        adata_umap.uns['pca'] = read_elem(z_tmp['uns/pca'])
+    del z_tmp
+
+    # =========================================================================
+    # Phase 3: Harmony
+    # =========================================================================
+    print(f"\n{'='*60}", flush=True)
+    print(f"[Phase 3] Harmony  cols={harmony_cols}  "
+          f"theta={args.harmony_theta}", flush=True)
+    print(f"{'='*60}", flush=True)
+    t3 = time.time()
+
+    z3 = zarr.open_group(dst_zarr, mode='r', zarr_format=2)
+    harmony_exists = (args.resume and
+                      'obsm' in z3 and 'X_pca_harmony' in z3['obsm'])
+
+    if harmony_exists:
+        print(f"  [RESUME] Loading X_pca_harmony", flush=True)
+        X_pca_harmony = np.asarray(read_elem(z3['obsm/X_pca_harmony']),
+                                   dtype=np.float32)
+    elif args.no_harmony:
+        print(f"  --no_harmony: X_pca used as X_pca_harmony", flush=True)
+        X_pca_harmony = X_pca.astype(np.float32)
+        _write_zarr(dst_zarr, 'obsm/X_pca_harmony', X_pca_harmony)
+    elif args.device == 'gpu':
+        X_np = X_pca.astype(np.float32)
+        adata_umap.obsm['X_pca'] = cp.asarray(X_np)
+        h_kw, h_info = _harmony_gpu_kwargs(rsc, args, harmony_cols)
+        print(f"  rsc {h_info['rsc_version']}  flavor={h_info['flavor']}  "
+              f"dtype={h_info['dtype']}  n_clusters={h_info['n_clusters']}  "
+              f"seed via {h_info['seed_kw']}", flush=True)
+        _pj = f"{save_dir}/params_stage3.json"
+        with open(_pj) as _f:
+            _params = json.load(_f)
+        _params['harmony_resolved'] = h_info
+        with open(_pj, 'w') as _f:
+            json.dump(_params, _f, indent=2)
+        rsc.pp.harmony_integrate(adata_umap, **h_kw)
+        X_pca_harmony = _to_numpy(adata_umap.obsm['X_pca_harmony'])
+        adata_umap.obsm['X_pca'] = X_np
+        cp.get_default_memory_pool().free_all_blocks()
+        _write_zarr(dst_zarr, 'obsm/X_pca_harmony', X_pca_harmony)
+    else:
+        import harmonypy as hm
+        for col in obs_meta.columns:
+            if obs_meta[col].dtype == object:
+                obs_meta[col] = pd.Categorical(obs_meta[col])
+        ho = hm.run_harmony(X_pca.astype(np.float32), obs_meta,
+                            vars_use=harmony_cols, max_iter_harmony=20,
+                            verbose=True, random_state=42,
+                            theta=args.harmony_theta)
+        X_pca_harmony = np.asarray(ho.Z_corr, dtype=np.float32)
+        _write_zarr(dst_zarr, 'obsm/X_pca_harmony', X_pca_harmony)
+
+    adata_umap.obsm['X_pca_harmony'] = X_pca_harmony
+    print(f"  output: {X_pca_harmony.shape}", flush=True)
+    print(f"[Phase 3 complete] {_fmt(time.time()-t3)}", flush=True)
+
+    # =========================================================================
+    # Phase 4: Neighbors
+    # =========================================================================
+    print(f"\n{'='*60}", flush=True)
+    print(f"[Phase 4] Neighbors  leiden_graph={args.leiden_graph}", flush=True)
+    print(f"{'='*60}", flush=True)
+    t4 = time.time()
+
+    need_cluster_graph = args.leiden_graph == 'cluster'
+    z4 = zarr.open_group(dst_zarr, mode='r', zarr_format=2)
+    umap_nbr_exists = (args.resume and 'obsp' in z4 and
+                       'neighbors_umap_connectivities' in z4['obsp'])
+    cluster_nbr_exists = (umap_nbr_exists and need_cluster_graph and
+                          'neighbors_cluster_connectivities' in z4['obsp'])
+
+    if umap_nbr_exists and (not need_cluster_graph or cluster_nbr_exists):
+        print(f"  [RESUME] Loading neighbor matrices", flush=True)
+        adata_umap.obsp['neighbors_umap_connectivities'] = read_elem(
+            z4['obsp/neighbors_umap_connectivities'])
+        adata_umap.obsp['neighbors_umap_distances'] = read_elem(
+            z4['obsp/neighbors_umap_distances'])
+        adata_umap.uns['neighbors_umap'] = read_elem(z4['uns/neighbors_umap'])
+        if need_cluster_graph:
+            adata_umap.obsp['neighbors_cluster_connectivities'] = read_elem(
+                z4['obsp/neighbors_cluster_connectivities'])
+            adata_umap.obsp['neighbors_cluster_distances'] = read_elem(
+                z4['obsp/neighbors_cluster_distances'])
+            adata_umap.uns['neighbors_cluster'] = read_elem(
+                z4['uns/neighbors_cluster'])
+    else:
+        X_harm_f32 = X_pca_harmony.astype(np.float32)
+        if args.device == 'gpu':
+            adata_umap.obsm['X_pca_harmony'] = cp.asarray(X_harm_f32)
+
+        print(f"  UMAP graph: n_neighbors={args.n_neighbors}  "
+              f"n_pcs=20  metric={args.metric}", flush=True)
+        nbr_fn = rsc.pp.neighbors if args.device == 'gpu' else sc.pp.neighbors
+        knn_kw = {}
+        if args.device == 'gpu':
+            import inspect, typing
+            _alg = inspect.signature(nbr_fn).parameters.get('algorithm')
+            _ok = typing.get_args(_alg.annotation) if _alg is not None and not isinstance(_alg.annotation, str) else ()
+            if _alg is None:
+                sys.exit('ERROR: installed rsc.pp.neighbors has no algorithm= argument')
+            if _ok and args.knn_algorithm not in _ok:
+                sys.exit(f'ERROR: --knn_algorithm {args.knn_algorithm} not in {_ok}')
+            knn_kw['algorithm'] = args.knn_algorithm
+            print(f"  kNN algorithm: {args.knn_algorithm}", flush=True)
+        nbr_fn(adata_umap, use_rep='X_pca_harmony',
+               n_neighbors=args.n_neighbors, n_pcs=20,
+               metric=args.metric, **_seed_kw(nbr_fn, 42), **knn_kw,
+               key_added='neighbors_umap')
+
+        if need_cluster_graph:
+            print(f"  Cluster graph: n_neighbors={args.cluster_n_neighbors}  "
+                  f"n_pcs={args.cluster_n_pcs}  "
+                  f"metric={args.cluster_metric}", flush=True)
+            nbr_fn(adata_umap, use_rep='X_pca_harmony',
+                   n_neighbors=args.cluster_n_neighbors,
+                   n_pcs=args.cluster_n_pcs,
+                   metric=args.cluster_metric, **_seed_kw(nbr_fn, 42), **knn_kw,
+                   key_added='neighbors_cluster')
+        else:
+            print(f"  --leiden_graph umap: cluster graph skipped", flush=True)
+
+        if args.device == 'gpu':
+            adata_umap.obsm['X_pca_harmony'] = X_harm_f32
+            _adata_to_cpu(adata_umap)
+            cp.get_default_memory_pool().free_all_blocks()
+
+        _write_zarr(dst_zarr, 'obsp/neighbors_umap_connectivities',
+                    adata_umap.obsp['neighbors_umap_connectivities'])
+        _write_zarr(dst_zarr, 'obsp/neighbors_umap_distances',
+                    adata_umap.obsp['neighbors_umap_distances'])
+        _write_zarr(dst_zarr, 'uns/neighbors_umap',
+                    adata_umap.uns['neighbors_umap'])
+        if need_cluster_graph:
+            _write_zarr(dst_zarr, 'obsp/neighbors_cluster_connectivities',
+                        adata_umap.obsp['neighbors_cluster_connectivities'])
+            _write_zarr(dst_zarr, 'obsp/neighbors_cluster_distances',
+                        adata_umap.obsp['neighbors_cluster_distances'])
+            _write_zarr(dst_zarr, 'uns/neighbors_cluster',
+                        adata_umap.uns['neighbors_cluster'])
+
+    print(f"[Phase 4 complete] {_fmt(time.time()-t4)}", flush=True)
+
+    # =========================================================================
+    # Phase 5: UMAP
+    # =========================================================================
+    print(f"\n{'='*60}", flush=True)
+    print(f"[Phase 5] UMAP  min_dist={args.min_dist}  spread={args.spread}",
+          flush=True)
+    print(f"{'='*60}", flush=True)
+    t5 = time.time()
+
+    z5 = zarr.open_group(dst_zarr, mode='r', zarr_format=2)
+    umap_exists = (args.resume and 'obsm' in z5 and 'X_umap' in z5['obsm'])
+
+    if umap_exists:
+        print(f"  [RESUME] Loading X_umap", flush=True)
+        adata_umap.obsm['X_umap'] = read_elem(z5['obsm/X_umap'])
+    else:
+        if args.device == 'gpu':
+            adata_umap.obsm['X_pca_harmony'] = cp.asarray(
+                X_pca_harmony.astype(np.float32))
+            rsc.tl.umap(adata_umap, neighbors_key='neighbors_umap',
+                        min_dist=args.min_dist, spread=args.spread,
+                        **_seed_kw(rsc.tl.umap, 42))
+            adata_umap.obsm['X_umap'] = _to_numpy(adata_umap.obsm['X_umap'])
+            adata_umap.obsm['X_pca_harmony'] = X_pca_harmony
+            cp.get_default_memory_pool().free_all_blocks()
+        else:
+            sc.tl.umap(adata_umap, neighbors_key='neighbors_umap',
+                       random_state=42, min_dist=args.min_dist,
+                       spread=args.spread, init_pos='random')
+        print(f"  X_umap: {adata_umap.obsm['X_umap'].shape}", flush=True)
+        _write_zarr(dst_zarr, 'obsm/X_umap', adata_umap.obsm['X_umap'])
+
+    print(f"[Phase 5 complete] {_fmt(time.time()-t5)}", flush=True)
+
+    # =========================================================================
+    # Phase 6: Leiden
+    # =========================================================================
+    print(f"\n{'='*60}", flush=True)
+    print(f"[Phase 6] Leiden  resolution={args.leiden_resolution}  "
+          f"graph={args.leiden_graph}", flush=True)
+    print(f"{'='*60}", flush=True)
+    t6 = time.time()
+
+    z6 = zarr.open_group(dst_zarr, mode='r', zarr_format=2)
+    leiden_obs    = read_elem(z6['obs'])
+    leiden_exists = args.resume and 'leiden' in leiden_obs.columns
+
+    if leiden_exists:
+        print(f"  [RESUME] leiden column already in zarr/obs", flush=True)
+        adata_umap.obs['leiden'] = leiden_obs['leiden'].values
+    else:
+        leiden_nbr_key = f'neighbors_{args.leiden_graph}'
+        if args.device == 'gpu':
+            adata_umap.obsm['X_pca_harmony'] = cp.asarray(
+                X_pca_harmony.astype(np.float32))
+            # re-upload neighbor graphs to GPU
+            rsc.tl.leiden(adata_umap, neighbors_key=leiden_nbr_key,
+                          n_iterations=100,
+                          resolution=args.leiden_resolution,
+                          **_seed_kw(rsc.tl.leiden, 42))
+            adata_umap.obsm['X_pca_harmony'] = X_pca_harmony
+            rsc.get.anndata_to_CPU(adata_umap)
+            cp.get_default_memory_pool().free_all_blocks()
+        else:
+            sc.tl.leiden(adata_umap, neighbors_key=leiden_nbr_key,
+                         flavor='igraph', n_iterations=2,
+                         resolution=args.leiden_resolution,
+                         random_state=42)
+
+        n_cl = adata_umap.obs['leiden'].nunique()
+        print(f"  {n_cl} clusters", flush=True)
+        print(adata_umap.obs['leiden'].value_counts().to_string(), flush=True)
+
+        obs_df = _fix_obs_dtypes(leiden_obs.copy())
+        obs_df['leiden'] = adata_umap.obs['leiden'].values
+        _write_zarr(dst_zarr, 'obs', obs_df)
+
+    print(f"[Phase 6 complete] {_fmt(time.time()-t6)}", flush=True)
+
+    # =========================================================================
+    # Phase 6b: optional h5ad
+    # =========================================================================
+    if args.save_h5ad:
+        h5ad_path = f"{save_dir}/{args.h5ad_name}"
+        print(f"\n  Writing {h5ad_path} ...", flush=True)
+        _adata_to_cpu(adata_umap)
+        _fix_obs_dtypes(adata_umap.obs)
+        adata_umap.write_h5ad(h5ad_path)
+        print(f"  → {os.path.getsize(h5ad_path)/1e9:.2f} GB", flush=True)
+
+    # =========================================================================
+    # Phase 7: Plots
+    # =========================================================================
+    print(f"\n{'='*60}", flush=True)
+    print("[Phase 7] Plots", flush=True)
+    print(f"{'='*60}", flush=True)
+    t7 = time.time()
+    plt_dir = f"{save_dir}/plot"
+    os.makedirs(plt_dir, exist_ok=True)
+
+    # EVR
+    if 'pca' in adata_umap.uns:
+        evr_arr = np.asarray(adata_umap.uns['pca']['variance_ratio'])
+        n_pcs   = len(evr_arr)
+        fig, axes = plt.subplots(1, 2, figsize=(12, 4))
+        axes[0].bar(range(1, n_pcs + 1), evr_arr * 100,
+                    color='steelblue', edgecolor='none')
+        axes[0].set_xlabel('PC'); axes[0].set_ylabel('EVR (%)')
+        axes[0].set_title('Per-PC explained variance')
+        axes[1].plot(range(1, n_pcs + 1), np.cumsum(evr_arr) * 100,
+                     marker='.', color='steelblue')
+        for y, c, lbl in [(90, 'red', '90%'), (95, 'orange', '95%')]:
+            axes[1].axhline(y, color=c, ls='--', lw=0.8, label=lbl)
+        axes[1].set_xlabel('PCs'); axes[1].set_ylabel('Cumulative EVR (%)')
+        axes[1].set_title('Cumulative explained variance')
+        axes[1].legend()
+        plt.tight_layout()
+        for ext in ('png', 'svg'):
+            plt.savefig(f"{plt_dir}/pca_variance_explained.{ext}",
+                        dpi=300 if ext == 'png' else None,
+                        bbox_inches='tight')
+        plt.close()
+        print(f"  Saved pca_variance_explained.{{png,svg}}", flush=True)
+
+    for col in ('sample', 'leiden'):
+        if col in adata_umap.obs.columns:
+            adata_umap.obs[col] = adata_umap.obs[col].astype('category')
+        fig, ax = plt.subplots(figsize=(8, 6))
+        sc.pl.umap(adata_umap, ax=ax, show=False,
+                   color=col if col in adata_umap.obs.columns else None,
+                   size=0.2)
+        plt.tight_layout()
+        for ext in ('png', 'svg'):
+            plt.savefig(f"{plt_dir}/umap_{col}.{ext}",
+                        dpi=300 if ext == 'png' else None,
+                        bbox_inches='tight')
+        plt.close()
+    print(f"  Saved umap_sample + umap_leiden → {plt_dir}/", flush=True)
+
+    print(f"[Phase 7 complete] {_fmt(time.time()-t7)}", flush=True)
+
+    # =========================================================================
+    # Summary
+    # =========================================================================
+    total = time.time() - script_start
+    print(f"\n{'='*60}", flush=True)
+    print(f"PIPELINE COMPLETE  {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}",
+          flush=True)
+    print(f"  device={args.device}  solver={args.solver}  "
+          f"lambda={lambda_val}  leiden_graph={args.leiden_graph}", flush=True)
+    timing = {
+        'phase1_load':      time.time() - script_start,  # placeholder; reuse t1
+        'phase2_pca':       t3 - t2,
+        'phase3_harmony':   t4 - t3,
+        'phase4_neighbors': t5 - t4,
+        'phase5_umap':      t6 - t5,
+        'phase6_leiden':    t7 - t6,
+        'phase7_plots':     time.time() - t7,
+        'total':            total,
+    }
+    # recompute phase1 properly
+    timing['phase1_load'] = t2 - script_start
+    for k, v in timing.items():
+        print(f"  {k:<22} {_fmt(v)}", flush=True)
+    pd.DataFrame([timing]).to_csv(f"{save_dir}/pipeline_timing.csv",
+                                  index=False)
+    print(f"\nOutputs → {dst_zarr}", flush=True)
+    print(f"Plots   → {plt_dir}/", flush=True)
+    print(f"{'='*60}", flush=True)

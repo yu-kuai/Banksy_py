@@ -72,6 +72,10 @@ import time
 import h5py
 import numpy as np
 import pandas as pd
+# pandas >= 3 infers StringDtype for text; anndata won't write StringArray by
+# default. Force legacy object strings.
+pd.options.mode.string_storage = "python"
+pd.options.future.infer_string = False
 import scipy.sparse as sp
 import zarr
 from anndata._io.specs import write_elem
@@ -155,6 +159,7 @@ def merge_10x_to_zarr(
     chunk_size=50_000,
     all_features=False,
     index_unique='_',
+    zarr_chunk=1 << 20,
     log=print,
 ):
     """
@@ -182,6 +187,11 @@ def merge_10x_to_zarr(
         Unassigned and Deprecated.
     index_unique : str
         Separator joining barcode and sample name in obs_names.
+    zarr_chunk : int
+        Elements per zarr chunk (= per file) of X/data, X/indices, X/indptr.
+        Default 1<<20 (previous behaviour). At ~1e10 nonzeros that is ~12k files
+        per array; 1<<24 cuts it ~16x for file-count quotas. stage2 copies these
+        chunks into layers/counts.
     log : callable
         Logging sink, defaults to print.
 
@@ -254,11 +264,11 @@ def merge_10x_to_zarr(
     xg.attrs['encoding-type'] = 'csr_matrix'
     xg.attrs['encoding-version'] = '0.1.0'
     xg.attrs['shape'] = [n_obs_total, n_var]
-    z_data = xg.create_dataset('data', shape=(0,), chunks=(1 << 20,),
+    z_data = xg.create_dataset('data', shape=(0,), chunks=(zarr_chunk,),
                                dtype='<f4')
-    z_ind = xg.create_dataset('indices', shape=(0,), chunks=(1 << 20,),
+    z_ind = xg.create_dataset('indices', shape=(0,), chunks=(zarr_chunk,),
                               dtype='<i8')
-    z_ptr = xg.create_dataset('indptr', shape=(1,), chunks=(1 << 20,),
+    z_ptr = xg.create_dataset('indptr', shape=(1,), chunks=(zarr_chunk,),
                               dtype='<i8')
     z_ptr[0] = 0
 
@@ -342,9 +352,16 @@ def merge_10x_to_zarr(
     log("\n[obs/var]")
     obs = pd.concat(obs_frames, axis=0)
     obs['sample'] = pd.Categorical(obs['sample'], categories=samples)
+    # pandas >= 3 reads strings as StringDtype, not object; anndata refuses to
+    # write StringArray unless allow_write_nullable_strings is set (and the
+    # result is unreadable by anndata < 0.11). Categorise both kinds, and
+    # keep the index as plain object strings.
     for c in obs.columns:
-        if obs[c].dtype == object and c != 'sample':
-            obs[c] = pd.Categorical(obs[c])
+        if c == 'sample':
+            continue
+        if obs[c].dtype == object or isinstance(obs[c].dtype, pd.StringDtype):
+            obs[c] = pd.Categorical(obs[c].astype(object))
+    obs.index = pd.Index(obs.index.astype(object), dtype=object)
     if {'x_centroid', 'y_centroid'}.issubset(obs.columns):
         obs['spatial_x'] = obs['x_centroid'].astype(np.float32)
         obs['spatial_y'] = obs['y_centroid'].astype(np.float32)
@@ -403,6 +420,9 @@ if __name__ == "__main__":
                         "'Gene Expression', dropping Negative Control "
                         'Codeword/Probe, Genomic Control, Unassigned and '
                         'Deprecated -- 6,624 of 24,674 on the Atera panel.')
+    p.add_argument('--zarr_chunk', type=int, default=1 << 20,
+                   help='elements per zarr chunk file for X (default 1048576; '
+                        '16777216 = ~16x fewer files)')
     p.add_argument('--index_unique', default='_',
                    help="separator joining barcode and sample in obs_names")
     args = p.parse_args()
@@ -419,6 +439,7 @@ if __name__ == "__main__":
             chunk_size=args.chunk_size,
             all_features=args.all_features,
             index_unique=args.index_unique,
+            zarr_chunk=args.zarr_chunk,
         )
     except (FileNotFoundError, FileExistsError, ValueError, RuntimeError) as e:
         sys.exit(f"ERROR: {e}")
