@@ -357,7 +357,6 @@ def _upload_csr_int32_gpu(X_cpu):
          cp.asarray(X_cpu.indptr.astype(np.int32, copy=False))),
         shape=X_cpu.shape,
     )
-    X_gpu.has_sorted_indices = True
     return X_gpu
 
 
