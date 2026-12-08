@@ -240,6 +240,12 @@ if __name__ == '__main__':
     p.add_argument('--lambda_val', type=float, default=None,
                    help='Override lambda. Default: read sample_lambda_vals.csv')
     p.add_argument('--n_comps', type=int, default=50)
+    p.add_argument('--max_tile_nnz', type=int, default=800_000_000,
+                   help='Auto-tile any sample whose nnz exceeds this in sparse_cov_gpu '
+                        'solvers. Default 800M (~6.4 GB float32+int32).')
+    p.add_argument('--n_tiles', type=int, default=None,
+                   help='Explicit tile count per sample (overrides --max_tile_nnz). '
+                        'None = automatic.')
     p.add_argument('--zscore', default='per_batch',
                    choices=['global', 'per_batch'])
     p.add_argument('--fp64', action='store_true', default=True,
@@ -483,6 +489,8 @@ if __name__ == '__main__':
             zscore=args.zscore,
             batch_key='sample',
             solver=args.solver,
+            max_tile_nnz=args.max_tile_nnz,
+            n_tiles=args.n_tiles,
         )
         if use_zarr_stream:
             pca_kwargs['input_zarr'] = dst_zarr
