@@ -211,6 +211,110 @@ def _adata_to_cpu(adata):
         pass
 
 
+def _umap_palette(k):
+    """k distinct hex colours: scanpy's default palettes, then an HSV wheel."""
+    from scanpy.plotting import palettes
+    for pal in (palettes.default_20, palettes.default_28, palettes.default_102):
+        if k <= len(pal):
+            return list(pal[:k])
+    from matplotlib.colors import hsv_to_rgb, to_hex
+    rng = np.random.default_rng(0)
+    h = (np.arange(k) * 0.618033988749895) % 1.0
+    sv = rng.uniform([0.55, 0.65], [0.95, 0.95], size=(k, 2))
+    return [to_hex(hsv_to_rgb((h[i], sv[i, 0], sv[i, 1]))) for i in range(k)]
+
+
+def _umap_raster_plot(xy, labels, col, out_png, mode, label_centroids=False,
+                      res=2000):
+    """Fast categorical UMAP image for tens of millions of cells.
+
+    mode='datashader': datashader aggregation; 'raster': numpy only. Each
+    pixel takes the colour of the first cell after a random shuffle (seed 0),
+    so no category is systematically drawn on top. Legend when <= 60
+    categories; category labels at medians if label_centroids.
+    """
+    from matplotlib.lines import Line2D
+    t = time.time()
+    xy = np.asarray(xy, dtype=np.float32)[:, :2]
+    cat = pd.Categorical(np.asarray(labels).astype(str))
+    try:
+        cat = cat.reorder_categories(sorted(cat.categories, key=int))
+    except ValueError:
+        cat = cat.reorder_categories(sorted(cat.categories))
+    cats = list(cat.categories)
+    codes = cat.codes.astype(np.int32)
+    pal = _umap_palette(len(cats))
+    lut = np.array([[int(h[i:i + 2], 16) for i in (1, 3, 5)] for h in pal],
+                   np.uint8)
+
+    lo, hi = xy.min(0), xy.max(0)
+    pad = (hi - lo) * 0.02
+    lo, hi = lo - pad, hi + pad
+    W = res
+    H = max(200, int(round(W * (hi[1] - lo[1]) / (hi[0] - lo[0]))))
+    perm = np.random.default_rng(0).permutation(len(codes))
+
+    if mode == 'datashader':
+        import datashader as ds
+        df = pd.DataFrame({'x': xy[perm, 0], 'y': xy[perm, 1],
+                           'c': codes[perm].astype(np.float32)})
+        cvs = ds.Canvas(plot_width=W, plot_height=H,
+                        x_range=(float(lo[0]), float(hi[0])),
+                        y_range=(float(lo[1]), float(hi[1])))
+        first = cvs.points(df, 'x', 'y', agg=ds.first('c')).to_numpy()
+        img_code = np.where(np.isnan(first), -1, first).astype(np.int32)
+        del df
+    else:
+        px = ((xy[perm, 0] - lo[0]) / (hi[0] - lo[0]) * W).astype(np.int64)
+        py = ((xy[perm, 1] - lo[1]) / (hi[1] - lo[1]) * H).astype(np.int64)
+        np.clip(px, 0, W - 1, out=px); np.clip(py, 0, H - 1, out=py)
+        pix = py * W + px
+        del px, py
+        _, first_idx = np.unique(pix, return_index=True)  # first cell per pixel
+        img_code = np.full(H * W, -1, np.int32)
+        img_code[pix[first_idx]] = codes[perm[first_idx]]
+        img_code = img_code.reshape(H, W)
+        del pix, first_idx
+
+    rgba = np.zeros((H, W, 4), np.uint8)
+    ok = img_code >= 0
+    rgba[ok, :3] = lut[img_code[ok]]
+    rgba[ok, 3] = 255
+
+    many = len(cats) > 60
+    fig, ax = plt.subplots(figsize=(10 if many else 12, 9))
+    ax.imshow(rgba, extent=(lo[0], hi[0], lo[1], hi[1]), origin='lower',
+              interpolation='none')
+    ax.set_aspect('equal'); ax.set_xticks([]); ax.set_yticks([])
+    for sp_ in ax.spines.values():
+        sp_.set_visible(False)
+    ax.set_xlabel('UMAP1'); ax.set_ylabel('UMAP2')
+    if label_centroids:
+        med = pd.DataFrame({'x': xy[:, 0], 'y': xy[:, 1], 'c': codes}) \
+            .groupby('c')[['x', 'y']].median()
+        for c, r in med.iterrows():
+            ax.text(r.x, r.y, cats[c], fontsize=9, fontweight='bold',
+                    ha='center', va='center',
+                    bbox=dict(boxstyle='round,pad=0.15', fc='white', ec='none',
+                              alpha=0.7))
+    if not many:
+        n = np.bincount(codes, minlength=len(cats))
+        handles = [Line2D([], [], marker='o', ls='', ms=6, mfc=pal[i], mec='none',
+                          label=f"{c}  ({n[i]/1e6:.2f}M)" if n[i] >= 1e5
+                          else f"{c}  ({n[i]/1e3:.1f}k)")
+                   for i, c in enumerate(cats)]
+        ax.legend(handles=handles, loc='upper left', bbox_to_anchor=(1.01, 1.0),
+                  ncol=1 if len(cats) <= 30 else 2, frameon=False, fontsize=8,
+                  handletextpad=0.2, labelspacing=0.25)
+    ax.set_title(f"UMAP: {col} (n={len(cats)}), {len(codes)/1e6:.1f}M cells, "
+                 f"random draw order ({mode})" + ("; legend omitted" if many else ""),
+                 loc='left', fontsize=11)
+    fig.savefig(out_png, dpi=200, bbox_inches='tight')
+    plt.close(fig)
+    print(f"  Saved {os.path.basename(out_png)} ({mode}, {time.time()-t:.0f}s)",
+          flush=True)
+
+
 # ══════════════════════════════════════════════════════════════════════════════
 if __name__ == '__main__':
     p = argparse.ArgumentParser(
@@ -246,6 +350,12 @@ if __name__ == '__main__':
     p.add_argument('--n_tiles', type=int, default=None,
                    help='Explicit tile count per sample (overrides --max_tile_nnz). '
                         'None = automatic.')
+    p.add_argument('--use_agf', action='store_true', default=False,
+                   help='Enable M=1 Azimuthal Gabor Filter (3g features).')
+    p.add_argument('--num_neighbours_agf', type=int, default=None,
+                   help='Spatial k-NN for AGF W1 (default: 2 * num_neighbours).')
+    p.add_argument('--no_center_agf', action='store_true', default=False,
+                   help='Disable per-cell centering of AGF weights (default: centered).')
     p.add_argument('--zscore', default='per_batch',
                    choices=['global', 'per_batch'])
     p.add_argument('--fp64', action='store_true', default=True,
@@ -303,6 +413,12 @@ if __name__ == '__main__':
                    help="Graph Leiden clusters on. 'umap' (default): reuse "
                         "the UMAP k-NN graph — no second neighbors build. "
                         "'cluster': separate k=cluster_n_neighbors graph.")
+    p.add_argument('--umap_plot', default='auto',
+                   choices=['auto', 'datashader', 'raster', 'scanpy'],
+                   help="Phase 7 UMAP plots. 'auto' (default): datashader if "
+                        "installed, else 'raster' (numpy rasteriser, same idea, "
+                        "no extra dependency). 'scanpy': sc.pl.umap scatter "
+                        "(slow: ~11 min on 80M cells).")
     # Resume / output
     p.add_argument('--resume', action='store_true',
                    help='Skip phases whose outputs already exist in zarr.')
@@ -452,17 +568,38 @@ if __name__ == '__main__':
         if args.save_w and os.path.exists(w_path):
             print(f"  Loading W from {w_path} ...", flush=True)
             W = sp.load_npz(w_path)
+            W_agf = None
+            w1_path = f"{output_dir}/W1_block.npz"
+            if args.use_agf and os.path.exists(w1_path):
+                W_agf = sp.load_npz(w1_path)
+                print(f"  W1 (AGF) loaded  shape={W_agf.shape}  nnz={W_agf.nnz}", flush=True)
             print(f"  W loaded  ({_fmt(time.time()-t_w)})  "
                   f"shape={W.shape}  nnz={W.nnz}", flush=True)
         else:
-            W = build_W_block(adata, batch_key='sample',
-                              num_neighbours=args.num_neighbours,
-                              nbr_weight_decay=args.nbr_weight_decay)
-            print(f"  W built  ({_fmt(time.time()-t_w)})  "
-                  f"shape={W.shape}  nnz={W.nnz}", flush=True)
-            if args.save_w:
-                sp.save_npz(w_path, W, compressed=False)
-                print(f"  W saved → {w_path}", flush=True)
+            if args.use_agf:
+                W, W_agf = build_W_block(adata, batch_key='sample',
+                                         num_neighbours=args.num_neighbours,
+                                         nbr_weight_decay=args.nbr_weight_decay,
+                                         max_m=1,
+                                         num_neighbours_agf=args.num_neighbours_agf,
+                                         center_agf=not args.no_center_agf)
+                print(f"  W0 built  ({_fmt(time.time()-t_w)})  "
+                      f"shape={W.shape}  nnz={W.nnz}", flush=True)
+                print(f"  W1 (AGF) shape={W_agf.shape}  nnz={W_agf.nnz}", flush=True)
+                if args.save_w:
+                    sp.save_npz(w_path, W, compressed=False)
+                    sp.save_npz(f"{output_dir}/W1_block.npz", W_agf, compressed=False)
+                    print(f"  W0 saved → {w_path}", flush=True)
+            else:
+                W_agf = None
+                W = build_W_block(adata, batch_key='sample',
+                                  num_neighbours=args.num_neighbours,
+                                  nbr_weight_decay=args.nbr_weight_decay)
+                print(f"  W built  ({_fmt(time.time()-t_w)})  "
+                      f"shape={W.shape}  nnz={W.nnz}", flush=True)
+                if args.save_w:
+                    sp.save_npz(w_path, W, compressed=False)
+                    print(f"  W saved → {w_path}", flush=True)
 
         # Subset W when --subset_indices provided (W was built on all cells
         # above; now cut to just the subset rows/cols so PCA sees subset × subset)
@@ -491,6 +628,7 @@ if __name__ == '__main__':
             solver=args.solver,
             max_tile_nnz=args.max_tile_nnz,
             n_tiles=args.n_tiles,
+            W_agf=W_agf,
         )
         if use_zarr_stream:
             pca_kwargs['input_zarr'] = dst_zarr
@@ -828,18 +966,33 @@ if __name__ == '__main__':
         plt.close()
         print(f"  Saved pca_variance_explained.{{png,svg}}", flush=True)
 
+    mode = args.umap_plot
+    if mode in ('auto', 'datashader'):
+        try:
+            import datashader  # noqa: F401
+            mode = 'datashader'
+        except ImportError:
+            if args.umap_plot == 'datashader':
+                raise
+            mode = 'raster'
+    print(f"  UMAP plots: {mode}", flush=True)
     for col in ('sample', 'leiden'):
-        if col in adata_umap.obs.columns:
+        if col not in adata_umap.obs.columns:
+            continue
+        if mode == 'scanpy':
             adata_umap.obs[col] = adata_umap.obs[col].astype('category')
-        fig, ax = plt.subplots(figsize=(8, 6))
-        sc.pl.umap(adata_umap, ax=ax, show=False,
-                   color=col if col in adata_umap.obs.columns else None,
-                   size=0.2)
-        plt.tight_layout()
-        # PNG only: an SVG stores every cell as a vector element (11.8 GB and
-        # ~30 min each at 84M cells, job 1275315); use the datashader plots.
-        plt.savefig(f"{plt_dir}/umap_{col}.png", dpi=300, bbox_inches='tight')
-        plt.close()
+            fig, ax = plt.subplots(figsize=(8, 6))
+            sc.pl.umap(adata_umap, ax=ax, show=False, color=col, size=0.2)
+            plt.tight_layout()
+            # PNG only: an SVG stores every cell as a vector element (11.8 GB and
+            # ~30 min each at 84M cells, job 1275315).
+            plt.savefig(f"{plt_dir}/umap_{col}.png", dpi=300, bbox_inches='tight')
+            plt.close()
+        else:
+            _umap_raster_plot(_to_numpy(adata_umap.obsm['X_umap']),
+                              adata_umap.obs[col], col,
+                              f"{plt_dir}/umap_{col}.png", mode,
+                              label_centroids=(col == 'leiden'))
     print(f"  Saved umap_sample + umap_leiden (png) → {plt_dir}/", flush=True)
 
     print(f"[Phase 7 complete] {_fmt(time.time()-t7)}", flush=True)

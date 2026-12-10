@@ -135,9 +135,39 @@ def _build_W_from_sorted(adata, batch_key, num_neighbours, nbr_weight_decay):
 # Fast W builder — cKDTree + pre-allocated CSR (no W_list, no block_diag)
 # ---------------------------------------------------------------------------
 
+def _compute_decay_weights(d_k, nbr_weight_decay, dtype=np.float64):
+    """Compute row-normalised spatial-distance weights from sorted distances d_k (n, k)."""
+    k = d_k.shape[1]
+    if nbr_weight_decay == 'scaled_gaussian':
+        if k % 2 == 1:
+            med = d_k[:, k // 2: k // 2 + 1]
+        else:
+            med = 0.5 * (d_k[:, k // 2 - 1: k // 2] + d_k[:, k // 2: k // 2 + 1])
+        w = np.exp(-np.square(d_k / np.maximum(med, 1e-12)))
+        w /= w.sum(axis=1, keepdims=True)
+    elif nbr_weight_decay == 'reciprocal':
+        w = 1.0 / np.maximum(d_k, 1e-12)
+        w /= w.sum(axis=1, keepdims=True)
+    elif nbr_weight_decay == 'reciprocal_squared':
+        w = 1.0 / np.maximum(np.square(d_k), 1e-24)
+        w /= w.sum(axis=1, keepdims=True)
+    elif nbr_weight_decay == 'uniform':
+        w = np.full((d_k.shape[0], k), 1.0 / k, dtype=dtype)
+        return w
+    elif nbr_weight_decay == 'ranked':
+        ranked_w = np.exp(-np.square(np.arange(1, k + 1, dtype=np.float64) * 1.5 / k))
+        ranked_w = ranked_w / ranked_w.sum()
+        w = np.broadcast_to(ranked_w, (d_k.shape[0], k)).copy()
+        return w.astype(dtype, copy=False)
+    else:
+        raise ValueError(f"Unknown nbr_weight_decay: '{nbr_weight_decay}'")
+    return w.astype(dtype, copy=False)
+
+
 def _build_W_from_sorted_fast(adata, batch_key, num_neighbours, nbr_weight_decay,
-                               dtype=np.float32, workers=-1):
-    """Fast drop-in for _build_W_from_sorted (max_m=0 only).
+                               dtype=np.float32, workers=-1,
+                               max_m=0, num_neighbours_agf=None, center_agf=True):
+    """Fast drop-in for _build_W_from_sorted. Supports max_m=0 (W0 only) or max_m=1 (W0+W1 AGF).
 
     Uses multi-threaded scipy.spatial.cKDTree, vectorised weight computation,
     and direct pre-allocated CSR assembly — no W_list, no block_diag call.
@@ -148,7 +178,10 @@ def _build_W_from_sorted_fast(adata, batch_key, num_neighbours, nbr_weight_decay
     from scipy.spatial import cKDTree
 
     n_total = adata.shape[0]
-    k       = int(num_neighbours)
+    k0      = int(num_neighbours)
+    k1      = int(num_neighbours_agf) if num_neighbours_agf is not None else 2 * k0
+    k_max   = max(k0, k1) if max_m == 1 else k0
+    k       = k0  # kept for W0 pre-alloc sizing below
 
     # Vectorised contiguous-slice detection — O(n_total), no per-sample scan
     col    = adata.obs[batch_key]
@@ -167,92 +200,116 @@ def _build_W_from_sorted_fast(adata, batch_key, num_neighbours, nbr_weight_decay
 
     spatial = np.asarray(adata.obsm['spatial'])
 
-    # Pre-allocate final CSR arrays once — nnz = n_total * k is exact.
+    # Pre-allocate W0 CSR arrays — nnz = n_total * k0 is exact.
     # idx_dtype matches ptr_dtype: when total_nnz >= 2**31-1 scipy would
     # silently upcast a narrower indices array to match indptr, doubling RAM.
-    total_nnz = n_total * k
+    total_nnz = n_total * k0
     ptr_dtype = np.int64 if total_nnz >= np.iinfo(np.int32).max else np.int32
     idx_dtype = ptr_dtype
 
-    indptr  = np.arange(0, total_nnz + 1, k, dtype=ptr_dtype)
+    indptr  = np.arange(0, total_nnz + 1, k0, dtype=ptr_dtype)
     indices = np.empty(total_nnz, dtype=idx_dtype)
     data    = np.empty(total_nnz, dtype=dtype)
 
-    if nbr_weight_decay == 'ranked':
-        ranked_w = np.exp(-np.square(np.arange(1, k + 1, dtype=np.float64) * 1.5 / k))
-        ranked_w = (ranked_w / ranked_w.sum()).astype(dtype)
+    # Pre-allocate W1 CSR arrays when max_m == 1
+    if max_m == 1:
+        total_nnz1 = n_total * k1
+        ptr_dtype1 = np.int64 if total_nnz1 >= np.iinfo(np.int32).max else np.int32
+        idx_dtype1 = ptr_dtype1
+        indptr1  = np.arange(0, total_nnz1 + 1, k1, dtype=ptr_dtype1)
+        indices1 = np.empty(total_nnz1, dtype=idx_dtype1)
+        data1    = np.empty(total_nnz1, dtype=np.complex64)
 
     for s, (start, end) in enumerate(zip(starts.tolist(), ends.tolist())):
         n_s = end - start
-        if n_s <= k:
+        if n_s <= k_max:
             raise ValueError(f"Sample {s} ({samples[s]}) has {n_s} cells "
-                             f"<= num_neighbours={k}")
+                             f"<= k_max={k_max}")
         t1 = time.time()
 
-        coords = np.ascontiguousarray(spatial[start:end], dtype=np.float64)
-        tree   = cKDTree(coords)
-        dists, nbr_idx = tree.query(coords, k=k + 1, workers=workers)
-        del tree, coords
+        coords_s = np.ascontiguousarray(spatial[start:end], dtype=np.float64)
+        tree     = cKDTree(coords_s)
+        dists, nbr_idx = tree.query(coords_s, k=k_max + 1, workers=workers)
+        del tree
 
         # Remove self-loop (col 0 is always self for non-duplicate coords)
         row_ids = np.arange(n_s, dtype=nbr_idx.dtype)
         bad = np.flatnonzero(nbr_idx[:, 0] != row_ids)
         if len(bad) == 0:
-            d_k = dists[:, 1:]
-            i_k = nbr_idx[:, 1:]
+            d_all = dists[:, 1:]
+            i_all = nbr_idx[:, 1:]
         else:
-            d_k = dists[:, 1:].copy()
-            i_k = nbr_idx[:, 1:].copy()
+            d_all = dists[:, 1:].copy()
+            i_all = nbr_idx[:, 1:].copy()
             for r in bad:
-                m      = nbr_idx[r] != r
-                d_k[r] = dists[r, m][:k]
-                i_k[r] = nbr_idx[r, m][:k]
+                m         = nbr_idx[r] != r
+                d_all[r]  = dists[r, m][:k_max]
+                i_all[r]  = nbr_idx[r, m][:k_max]
         del dists, nbr_idx
 
-        # Vectorised weights (d_k already sorted ascending along axis=1)
-        if nbr_weight_decay == 'scaled_gaussian':
-            if k % 2 == 1:
-                med = d_k[:, k // 2: k // 2 + 1]
-            else:
-                med = 0.5 * (d_k[:, k // 2 - 1: k // 2] + d_k[:, k // 2: k // 2 + 1])
-            w = np.exp(-np.square(d_k / np.maximum(med, 1e-12)))
-            w /= w.sum(axis=1, keepdims=True)
-            w = w.astype(dtype, copy=False)
-        elif nbr_weight_decay == 'reciprocal':
-            w = 1.0 / np.maximum(d_k, 1e-12)
-            w /= w.sum(axis=1, keepdims=True)
-            w = w.astype(dtype, copy=False)
-        elif nbr_weight_decay == 'reciprocal_squared':
-            w = 1.0 / np.maximum(np.square(d_k), 1e-24)
-            w /= w.sum(axis=1, keepdims=True)
-            w = w.astype(dtype, copy=False)
-        elif nbr_weight_decay == 'uniform':
-            w = np.full((n_s, k), 1.0 / k, dtype=dtype)
-        elif nbr_weight_decay == 'ranked':
-            w = np.broadcast_to(ranked_w, (n_s, k)).copy()
-        else:
-            raise ValueError(f"Unknown nbr_weight_decay: '{nbr_weight_decay}'")
-        del d_k
+        # W0: use first k0 columns
+        d_k0 = d_all[:, :k0]
+        i_k0 = i_all[:, :k0]
+        w0   = _compute_decay_weights(d_k0, nbr_weight_decay, dtype=np.float64).astype(dtype, copy=False)
+        del d_k0
 
-        # Sort indices within each row (canonical CSR) then write into global buffer
-        order      = np.argsort(i_k, axis=1)
-        i_k_sorted = np.take_along_axis(i_k,   order, axis=1)
-        w_sorted   = np.take_along_axis(w,      order, axis=1)
-        del i_k, w, order
+        order0      = np.argsort(i_k0, axis=1)
+        i_k0_sorted = np.take_along_axis(i_k0, order0, axis=1)
+        w0_sorted   = np.take_along_axis(w0,   order0, axis=1)
+        del i_k0, w0, order0
 
-        lo, hi          = start * k, end * k
-        indices[lo:hi]  = (i_k_sorted.ravel().astype(idx_dtype, copy=False) + start)
-        data[lo:hi]     = w_sorted.ravel()
-        del i_k_sorted, w_sorted
+        lo0, hi0        = start * k0, end * k0
+        indices[lo0:hi0] = (i_k0_sorted.ravel().astype(idx_dtype, copy=False) + start)
+        data[lo0:hi0]    = w0_sorted.ravel()
+        del i_k0_sorted, w0_sorted
 
+        if max_m == 1:
+            d_k1 = d_all[:, :k1]
+            i_k1 = i_all[:, :k1]
+            w1   = _compute_decay_weights(d_k1, nbr_weight_decay, dtype=np.float64)
+            del d_k1
+
+            dx    = coords_s[i_k1, 0] - coords_s[:, 0:1]
+            dy    = coords_s[i_k1, 1] - coords_s[:, 1:2]
+            theta = np.arctan2(dy, dx)
+            del dx, dy
+            re = w1 * np.cos(theta)
+            im = w1 * np.sin(theta)
+            del w1, theta
+            if center_agf:
+                re -= re.mean(axis=1, keepdims=True)
+                im -= im.mean(axis=1, keepdims=True)
+            c1 = (re + 1j * im).astype(np.complex64)
+            del re, im
+
+            order1      = np.argsort(i_k1, axis=1)
+            i_k1_sorted = np.take_along_axis(i_k1, order1, axis=1)
+            c1_sorted   = np.take_along_axis(c1,   order1, axis=1)
+            del i_k1, c1, order1
+
+            lo1, hi1         = start * k1, end * k1
+            indices1[lo1:hi1] = (i_k1_sorted.ravel().astype(idx_dtype1, copy=False) + start)
+            data1[lo1:hi1]    = c1_sorted.ravel()
+            del i_k1_sorted, c1_sorted
+
+        del d_all, i_all
+        del coords_s
         print(f"\n[{s+1}/{n_samples}] {samples[s]}  ({n_s} cells)  "
               f"({time.time()-t1:.2f}s)", flush=True)
 
-    W_block = sparse.csr_matrix((data, indices, indptr),
+    W0 = sparse.csr_matrix((data, indices, indptr),
+                            shape=(n_total, n_total), copy=False)
+    W0.has_sorted_indices = True
+    print(f"\n  W0 shape={W0.shape}  nnz={W0.nnz}", flush=True)
+
+    if max_m == 1:
+        W1 = sparse.csr_matrix((data1, indices1, indptr1),
                                 shape=(n_total, n_total), copy=False)
-    W_block.has_sorted_indices = True
-    print(f"\n  W_block shape={W_block.shape}  nnz={W_block.nnz}", flush=True)
-    return W_block
+        W1.has_sorted_indices = True
+        print(f"  W1 shape={W1.shape}  nnz={W1.nnz}", flush=True)
+        return W0, W1
+
+    return W0
 
 
 # ---------------------------------------------------------------------------
@@ -289,7 +346,10 @@ def get_sorted_idx(adata, batch_key='sample'):
 def build_W_block(adata, batch_key='sample',
                   num_neighbours=15,
                   nbr_weight_decay='scaled_gaussian',
-                  fast=True):
+                  fast=True,
+                  max_m=0,
+                  num_neighbours_agf=None,
+                  center_agf=True):
     """Build block-diagonal spatial W from an adata sorted by (batch_key, obs_name).
 
     Only uses obsm['spatial'] and obs[batch_key] — does not access X.
@@ -305,12 +365,27 @@ def build_W_block(adata, batch_key='sample',
     nbr_weight_decay : str
     fast : bool
         If True, use _build_W_from_sorted_fast (cKDTree, pre-allocated CSR,
-        float32). ~10-15× faster than the default path. Default False.
+        float32). ~10-15× faster than the default path. Default True.
+    max_m : int
+        0 = standard BANKSY (returns W0 only).
+        1 = AGF M=1 (returns (W0, W1) where W1 is complex64 CSR).
+    num_neighbours_agf : int or None
+        k for W1 AGF graph. Default: 2 * num_neighbours.
+    center_agf : bool
+        Per-cell centering of complex weights (default True, matches R BANKSY).
 
     Returns
     -------
-    W_block : csr_matrix  (n_cells, n_cells)
+    W_block : csr_matrix  (n_cells, n_cells)              when max_m == 0
+    (W0, W1) : (csr_matrix, csr_matrix[complex64])        when max_m == 1
     """
+    if max_m == 1:
+        if not fast:
+            raise ValueError("max_m=1 requires fast=True")
+        return _build_W_from_sorted_fast(adata, batch_key, num_neighbours,
+                                         nbr_weight_decay, max_m=1,
+                                         num_neighbours_agf=num_neighbours_agf,
+                                         center_agf=center_agf)
     if fast:
         return _build_W_from_sorted_fast(adata, batch_key, num_neighbours,
                                          nbr_weight_decay)
