@@ -20,13 +20,13 @@ Phases
 
 Fixes vs the three scripts this replaces
 -----------------------------------------
-  * input_zarr passed to run_banksy_pca for sparse_cov_gpu solvers (was missing
+  * input_zarr passed to run_banksy_pca for gram_gpu solvers (was missing
     → crash)
   * rmm pool_allocator re-enabled after PCA on GPU path (PCA resets it to False
     via banksy_pca_asym; Harmony/UMAP OOM without the pool)
   * --resume propagated correctly to all phases (Phases 3-6 were hardcoded
     False in stage3_cluster_gpu.py)
-  * X never loaded for sparse_cov_gpu (it streams via input_zarr)
+  * X never loaded for gram_gpu (it streams via input_zarr)
   * X stays float32 for GPU solvers; fp64 only on CPU where PROPACK needs it
   * neighbors_cluster graph skipped when --leiden_graph umap (was always built)
   * W saved only with explicit --save_w (build is now ~30-60s; default skip)
@@ -37,7 +37,7 @@ Usage
   python stage3_cluster.py \\
       --device gpu \\
       --output_dir /path/to/merged_normalised \\
-      --solver sparse_cov_gpu_1pass \\
+      --solver gram_gpu \\
       --lambda_val 0.2
 
   python stage3_cluster.py \\
@@ -83,9 +83,9 @@ sys.path.insert(0, os.path.abspath(_SCRIPTS_DIR))
 from banksy_pca_multi import get_sorted_idx, build_W_block
 from banksy_pca_asym import run_banksy_pca
 
-_GPU_SOLVERS = {'linop_gpu', 'dask_gpu', 'sparse_cov_gpu', 'sparse_cov_gpu_1pass'}
-_ZARR_STREAM_SOLVERS = {'sparse_cov_gpu', 'sparse_cov_gpu_1pass',
-                         'sparse_cov_cpu', 'dask_cpu'}
+_GPU_SOLVERS = {'linop_gpu', 'dask_gpu', 'gram_gpu', 'gram_gpu'}
+_ZARR_STREAM_SOLVERS = {'gram_gpu', 'gram_gpu',
+                         'gram_cpu', 'dask_cpu'}
 
 
 def _fmt(s):
@@ -336,16 +336,16 @@ if __name__ == '__main__':
                         '(opt-in; build is ~30-60 s so default is skip).')
     # PCA
     p.add_argument('--solver', default=None,
-                   choices=['linop_gpu', 'dask_gpu', 'sparse_cov_gpu',
-                            'sparse_cov_gpu_1pass',
-                            'linop_cpu', 'dask_cpu', 'sparse_cov_cpu'],
-                   help='Default: sparse_cov_gpu_1pass for --device gpu, '
+                   choices=['linop_gpu', 'dask_gpu', 'gram_gpu',
+                            'gram_gpu',
+                            'linop_cpu', 'dask_cpu', 'gram_cpu'],
+                   help='Default: gram_gpu for --device gpu, '
                         'linop_cpu for --device cpu.')
     p.add_argument('--lambda_val', type=float, default=None,
                    help='Override lambda. Default: read sample_lambda_vals.csv')
     p.add_argument('--n_comps', type=int, default=50)
     p.add_argument('--max_tile_nnz', type=int, default=800_000_000,
-                   help='Auto-tile any sample whose nnz exceeds this in sparse_cov_gpu '
+                   help='Auto-tile any sample whose nnz exceeds this in gram_gpu '
                         'solvers. Default 800M (~6.4 GB float32+int32).')
     p.add_argument('--n_tiles', type=int, default=None,
                    help='Explicit tile count per sample (overrides --max_tile_nnz). '
@@ -437,7 +437,7 @@ if __name__ == '__main__':
     os.makedirs(save_dir,   exist_ok=True)
 
     if args.solver is None:
-        args.solver = ('sparse_cov_gpu_1pass' if args.device == 'gpu'
+        args.solver = ('gram_gpu' if args.device == 'gpu'
                        else 'linop_cpu')
 
     if args.device == 'gpu' and args.solver not in _GPU_SOLVERS:

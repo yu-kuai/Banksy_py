@@ -10,20 +10,20 @@
 #   linop_gpu          : matrix-free CuPy LinearOperator + cupyx svds ARPACK (GPU)
 #   dask_cpu           : lazy dask BANKSY + scanpy covariance_eigh (CPU)
 #   dask_gpu           : lazy dask BANKSY + rapids-singlecell covariance_eigh (GPU)
-#   sparse_cov_cpu     : 1-pass sparse covariance + eigh (CPU, fp32 C, fp64 C_ss scratch)
-#   sparse_cov_gpu     : 1-pass sparse covariance + eigh (GPU, fp32 throughout)
-#   sparse_cov_cpu_1pass : alias for sparse_cov_cpu (explicit 1-pass name)
-#   sparse_cov_gpu_1pass : alias for sparse_cov_gpu (explicit 1-pass name)
+#   gram_cpu     : 1-pass sparse covariance + eigh (CPU, fp32 C, fp64 C_ss scratch)
+#   gram_gpu     : 1-pass sparse covariance + eigh (GPU, fp32 throughout)
+#   gram_cpu : alias for gram_cpu (explicit 1-pass name)
+#   gram_gpu : alias for gram_gpu (explicit 1-pass name)
 #
-# sparse_cov notes:
+# gram notes:
 #   - only valid with zscore='per_batch'
 #   - H pre-centered (1 SpMV per sample) → no cancellation in C_hh; C_hh/C_sh in fp32
 #   - C_ss computed in fp64 scratch (X.T@X - n*outer(mu,mu) is cancellation-prone)
 #   - per-sample stats cached during cov build; recovery uses cache (no W@X re-pass)
 #
 # Scaling assumption (multi-sample only):
-#   Each sample's X_s must fit in GPU VRAM (sparse_cov_gpu) or CPU RAM
-#   (sparse_cov_cpu) as a whole sparse matrix — the covariance loop loads the
+#   Each sample's X_s must fit in GPU VRAM (gram_gpu) or CPU RAM
+#   (gram_cpu) as a whole sparse matrix — the covariance loop loads the
 #   full sample before chunking rows.  Typical safe range: ≤ 2M cells/sample
 #   on a 40 GB A100.  A single sample containing the full dataset (e.g. 100M
 #   cells) is NOT supported and will OOM.
@@ -65,8 +65,8 @@ _proc = psutil.Process(os.getpid())
 _t0   = time.time()
 
 SOLVERS = ('linop_cpu', 'linop_gpu', 'dask_cpu', 'dask_gpu',
-           'sparse_cov_cpu', 'sparse_cov_gpu',
-           'sparse_cov_cpu_1pass', 'sparse_cov_gpu_1pass')
+           'gram_cpu', 'gram_gpu',
+           'gram_cpu', 'gram_gpu')
 
 
 class MemMonitor:
@@ -901,7 +901,7 @@ def _pca_linop_cpu_asym(X_csr_self, X_csr_nbr, W, lambda_val,
 
 
 # ---------------------------------------------------------------------------
-# Solver: sparse_cov_cpu
+# Solver: gram_cpu
 # ---------------------------------------------------------------------------
 
 def _build_banksy_cov_sparse(X_csr_self, X_csr_nbr, W,
@@ -938,7 +938,7 @@ def _build_banksy_cov_sparse(X_csr_self, X_csr_nbr, W,
         Xn_s = (X_s if _nbr_is_self
                 else _csr_row_view(X_csr_nbr, start, end).astype(fp_dtype, copy=False))
         W_s  = W[start:end, start:end].astype(fp_dtype, copy=False)
-        print(f"  [sparse_cov {s+1}/{n_samp}] cells {start}:{end}", flush=True)
+        print(f"  [gram {s+1}/{n_samp}] cells {start}:{end}", flush=True)
 
         if zscore == 'global':
             mu_x_s = X_mean.astype(fp_dtype)
@@ -1013,7 +1013,7 @@ def _build_banksy_cov_sparse_zarr(input_zarr, n_genes, W,
         X_s = _load_csr_from_zarr(input_zarr, start, end, n_genes,
                                    gene_indices).astype(fp_dtype, copy=False)
         W_s = W[start:end, start:end].astype(fp_dtype, copy=False)
-        print(f"  [sparse_cov_zarr {s+1}/{n_samp}] cells {start}:{end}", flush=True)
+        print(f"  [gram_zarr {s+1}/{n_samp}] cells {start}:{end}", flush=True)
 
         if zscore == 'global':
             mu_x_s = X_mean.astype(fp_dtype)
@@ -1061,7 +1061,7 @@ def _build_banksy_cov_sparse_zarr(input_zarr, n_genes, W,
     return C
 
 
-def _build_banksy_cov_1pass(X_csr_self, X_csr_nbr, W, sample_slices,
+def _build_banksy_cov(X_csr_self, X_csr_nbr, W, sample_slices,
                             lambda_val, chunk_size, fp_dtype):
     """In-memory CPU single-pass covariance; only valid for zscore='per_batch'.
 
@@ -1097,7 +1097,7 @@ def _build_banksy_cov_1pass(X_csr_self, X_csr_nbr, W, sample_slices,
         Xn_s     = (X_s if _nbr_is_self
                     else _csr_row_view(X_csr_nbr, start, end).astype(fp_dtype, copy=False))
         W_s      = W[start:end, start:end].astype(fp_dtype, copy=False)
-        print(f"  [sparse_cov_1pass {s+1}/{n_samp}] cells {start}:{end}", flush=True)
+        print(f"  [gram {s+1}/{n_samp}] cells {start}:{end}", flush=True)
 
         # Self block: mu in fp64, gram cast to fp64 before subtraction (precision)
         mu_x_s  = np.asarray(X_s.sum(axis=0)).ravel().astype(np.float64) / n_s
@@ -1152,7 +1152,7 @@ def _build_banksy_cov_1pass(X_csr_self, X_csr_nbr, W, sample_slices,
     return C, mu_self_all, sx_self_all, mu_nbr_all, sn_nbr_all
 
 
-def _build_banksy_cov_zarr_1pass(input_zarr, n_genes, W, sample_slices,
+def _build_banksy_cov_zarr(input_zarr, n_genes, W, sample_slices,
                                    lambda_val, chunk_size, fp_dtype,
                                    gene_indices=None):
     """Zarr CPU single-pass covariance; only valid for zscore='per_batch'.
@@ -1187,7 +1187,7 @@ def _build_banksy_cov_zarr_1pass(input_zarr, n_genes, W, sample_slices,
         X_s = _load_csr_from_zarr(input_zarr, start, end, n_genes,
                                    gene_indices).astype(fp_dtype, copy=False)
         W_s = W[start:end, start:end].astype(fp_dtype, copy=False)
-        print(f"  [sparse_cov_zarr_1pass {s+1}/{n_samp}] cells {start}:{end}", flush=True)
+        print(f"  [gram_zarr {s+1}/{n_samp}] cells {start}:{end}", flush=True)
 
         # Self block: mu in fp64, gram cast to fp64 before subtraction (precision)
         mu_x_s  = np.asarray(X_s.sum(axis=0)).ravel().astype(np.float64) / n_s
@@ -1242,7 +1242,7 @@ def _build_banksy_cov_zarr_1pass(input_zarr, n_genes, W, sample_slices,
     return C, mu_self_all, sx_self_all, mu_nbr_all, sn_nbr_all
 
 
-def _pca_sparse_cov_cpu_asym(X_csr_self, X_csr_nbr, W, lambda_val,
+def _pca_gram_cpu_legacy_asym(X_csr_self, X_csr_nbr, W, lambda_val,
                               X_mean, X_std, nbr_mean, nbr_std, n_comps,
                               zscore, sample_slices,
                               mu_self, std_self, mu_nbr, std_nbr,
@@ -1387,10 +1387,10 @@ def _pca_sparse_cov_cpu_asym(X_csr_self, X_csr_nbr, W, lambda_val,
 
 
 # ---------------------------------------------------------------------------
-# Solver: sparse_cov_cpu_1pass
+# Solver: gram_cpu
 # ---------------------------------------------------------------------------
 
-def _build_banksy_cov_cpu_1pass_agf(X_or_zarr, n_genes, W, W_agf, sample_slices,
+def _build_banksy_cov_cpu_agf(X_or_zarr, n_genes, W, W_agf, sample_slices,
                                      lambda_val, chunk_size, fp_dtype,
                                      gene_indices=None, zarr_mode=False):
     """CPU 1-pass covariance for M=1 AGF (3-block: X, H0, |H1|).
@@ -1434,7 +1434,7 @@ def _build_banksy_cov_cpu_1pass_agf(X_or_zarr, n_genes, W, W_agf, sample_slices,
         W0_s     = W[start:end, start:end].astype(fp_dtype, copy=False)
         W1_s_cpu = _csr_diag_block(W_agf, start, end)
         W1_re, W1_im = _split_w1_cpu(W1_s_cpu)
-        print(f"  [sparse_cov_cpu_1pass AGF {s+1}/{n_samp}] cells {start}:{end}", flush=True)
+        print(f"  [gram_cpu AGF {s+1}/{n_samp}] cells {start}:{end}", flush=True)
 
         # Self block: mu/std in fp64
         mu_x_s  = np.asarray(X_s.sum(axis=0)).ravel().astype(np.float64) / n_s
@@ -1523,7 +1523,7 @@ def _build_banksy_cov_cpu_1pass_agf(X_or_zarr, n_genes, W, W_agf, sample_slices,
     return C, mu_self_all, sx_self_all, mu_nbr_all, sn_nbr_all, mu_agf_all, sa_agf_all
 
 
-def _pca_sparse_cov_cpu_1pass_asym(X_csr_self, X_csr_nbr, W, lambda_val,
+def _pca_gram_cpu_asym(X_csr_self, X_csr_nbr, W, lambda_val,
                                     n_comps, sample_slices,
                                     chunk_size=50_000, fp_dtype=np.float64,
                                     input_zarr=None, n_genes=None, gene_indices=None,
@@ -1532,7 +1532,7 @@ def _pca_sparse_cov_cpu_1pass_asym(X_csr_self, X_csr_nbr, W, lambda_val,
 
     Fuses per-sample stats computation and covariance accumulation into one loop
     per sample, eliminating the separate zarr/memory stats pass.
-    Only supports zscore='per_batch'. Recovery step identical to sparse_cov_cpu.
+    Only supports zscore='per_batch'. Recovery step identical to gram_cpu.
     When W_agf is not None, adds the M=1 AGF block (3g features total).
     """
     from scipy.linalg import eigh
@@ -1559,19 +1559,19 @@ def _pca_sparse_cov_cpu_1pass_asym(X_csr_self, X_csr_nbr, W, lambda_val,
     if W_agf is not None:
         # AGF path: build 3g x 3g covariance
         C, mu_self_all, sx_self_all, mu_nbr_all, sn_nbr_all, mu_agf_all, sa_agf_all = \
-            _build_banksy_cov_cpu_1pass_agf(
+            _build_banksy_cov_cpu_agf(
                 input_zarr if _zarr_mode else X_csr_self,
                 n_genes, W, W_agf, sample_slices,
                 lambda_val, chunk_size, fp_dtype,
                 gene_indices=gene_indices, zarr_mode=_zarr_mode,
             )
     elif _zarr_mode:
-        C, mu_self_all, sx_self_all, mu_nbr_all, sn_nbr_all = _build_banksy_cov_zarr_1pass(
+        C, mu_self_all, sx_self_all, mu_nbr_all, sn_nbr_all = _build_banksy_cov_zarr(
             input_zarr, n_genes, W, sample_slices,
             lambda_val, chunk_size, fp_dtype, gene_indices=gene_indices,
         )
     else:
-        C, mu_self_all, sx_self_all, mu_nbr_all, sn_nbr_all = _build_banksy_cov_1pass(
+        C, mu_self_all, sx_self_all, mu_nbr_all, sn_nbr_all = _build_banksy_cov(
             X_csr_self, X_csr_nbr, W, sample_slices,
             lambda_val, chunk_size, fp_dtype,
         )
@@ -1699,7 +1699,7 @@ def _pca_sparse_cov_cpu_1pass_asym(X_csr_self, X_csr_nbr, W, lambda_val,
 
 
 # ---------------------------------------------------------------------------
-# Solver: sparse_cov_gpu
+# Solver: gram_gpu
 # ---------------------------------------------------------------------------
 
 def _build_banksy_cov_sparse_gpu(X_csr_self, X_csr_nbr, W_gpu,
@@ -1740,7 +1740,7 @@ def _build_banksy_cov_sparse_gpu(X_csr_self, X_csr_nbr, W_gpu,
         if not _nbr_is_self:
             Xn_s_gpu.sort_indices()
         W_s_gpu = W_gpu[start:end, start:end]
-        print(f"  [sparse_cov_gpu {s+1}/{n_samp}] cells {start}:{end}", flush=True)
+        print(f"  [gram_gpu {s+1}/{n_samp}] cells {start}:{end}", flush=True)
 
         if zscore == 'global':
             mu_x_s = cp.asarray(X_mean.astype(np.float32))
@@ -1825,7 +1825,7 @@ def _build_banksy_cov_sparse_zarr_gpu(input_zarr, n_genes, W_gpu,
         X_s_gpu = csp.csr_matrix(X_s_cpu); del X_s_cpu
         X_s_gpu.sort_indices()
         W_s_gpu = W_gpu[start:end, start:end]
-        print(f"  [sparse_cov_gpu_zarr {s+1}/{n_samp}] cells {start}:{end}", flush=True)
+        print(f"  [gram_gpu_zarr {s+1}/{n_samp}] cells {start}:{end}", flush=True)
 
         if zscore == 'global':
             mu_x_s = cp.asarray(X_mean.astype(np.float32))
@@ -1879,14 +1879,14 @@ def _build_banksy_cov_sparse_zarr_gpu(input_zarr, n_genes, W_gpu,
     return C
 
 
-def _pca_sparse_cov_gpu_asym(X_csr_self, X_csr_nbr, W, lambda_val,
+def _pca_gram_gpu_legacy_asym(X_csr_self, X_csr_nbr, W, lambda_val,
                                X_mean, X_std, nbr_mean, nbr_std, n_comps,
                                zscore, sample_slices,
                                mu_self, std_self, mu_nbr, std_nbr,
                                chunk_size=20_000,
                                input_zarr=None, n_genes=None, gene_indices=None):
     """BANKSY PCA via explicit sparse covariance + GPU eigh.
-    Same algorithm as sparse_cov_cpu with GPU acceleration:
+    Same algorithm as gram_cpu with GPU acceleration:
     - gram_csr_upper CUDA kernel for XᵀX (no dense X, upper-triangle atomicAdd)
     - cuBLAS DGEMM for h_chunk products
     - cp.linalg.eigh (cuSOLVER) for eigendecomposition
@@ -2001,10 +2001,10 @@ def _pca_sparse_cov_gpu_asym(X_csr_self, X_csr_nbr, W, lambda_val,
 
 
 # ---------------------------------------------------------------------------
-# Solver: sparse_cov_gpu_1pass
+# Solver: gram_gpu
 # ---------------------------------------------------------------------------
 
-def _build_banksy_cov_zarr_gpu_1pass_agf(input_zarr, n_genes, W, W_agf, sample_slices,
+def _build_banksy_cov_zarr_gpu_agf(input_zarr, n_genes, W, W_agf, sample_slices,
                                           lambda_val, chunk_size, gene_indices=None,
                                           max_tile_nnz=800_000_000, n_tiles=None,
                                           spatial_coords=None):
@@ -2043,7 +2043,7 @@ def _build_banksy_cov_zarr_gpu_1pass_agf(input_zarr, n_genes, W, W_agf, sample_s
         W0_s_cpu = _csr_diag_block(W,     start, end)
         W1_s_cpu = _csr_diag_block(W_agf, start, end)
         coords_s = spatial_coords[start:end] if spatial_coords is not None else None
-        print(f"  [sparse_cov_gpu_1pass AGF {s+1}/{n_samp}] cells {start}:{end}  nnz={X_s_cpu.nnz}", flush=True)
+        print(f"  [gram_gpu AGF {s+1}/{n_samp}] cells {start}:{end}  nnz={X_s_cpu.nnz}", flush=True)
 
         needs_tiling = (
             (n_tiles is not None and n_tiles > 1)
@@ -2217,7 +2217,7 @@ def _build_banksy_cov_zarr_gpu_1pass_agf(input_zarr, n_genes, W, W_agf, sample_s
     return C_gpu, mu_self_all, sx_self_all, mu_nbr_all, sn_nbr_all, mu_agf_all, sa_agf_all
 
 
-def _build_banksy_cov_zarr_gpu_1pass(input_zarr, n_genes, W, sample_slices,
+def _build_banksy_cov_zarr_gpu(input_zarr, n_genes, W, sample_slices,
                                       lambda_val, chunk_size, gene_indices=None,
                                       max_tile_nnz=800_000_000, n_tiles=None,
                                       spatial_coords=None, W_agf=None):
@@ -2242,7 +2242,7 @@ def _build_banksy_cov_zarr_gpu_1pass(input_zarr, n_genes, W, sample_slices,
     n_nbr  = n_self
 
     if W_agf is not None:
-        return _build_banksy_cov_zarr_gpu_1pass_agf(
+        return _build_banksy_cov_zarr_gpu_agf(
             input_zarr, n_genes, W, W_agf, sample_slices,
             lambda_val, chunk_size, gene_indices=gene_indices,
             max_tile_nnz=max_tile_nnz, n_tiles=n_tiles,
@@ -2268,7 +2268,7 @@ def _build_banksy_cov_zarr_gpu_1pass(input_zarr, n_genes, W, sample_slices,
         X_s_cpu = _load_csr_from_zarr(input_zarr, start, end, n_genes, gene_indices)
         W_s_cpu = _csr_diag_block(W, start, end)
         coords_s = spatial_coords[start:end] if spatial_coords is not None else None
-        print(f"  [sparse_cov_gpu_1pass {s+1}/{n_samp}] cells {start}:{end}  nnz={X_s_cpu.nnz}", flush=True)
+        print(f"  [gram_gpu {s+1}/{n_samp}] cells {start}:{end}  nnz={X_s_cpu.nnz}", flush=True)
 
         needs_tiling = (
             (n_tiles is not None and n_tiles > 1)
@@ -2405,7 +2405,7 @@ def _build_banksy_cov_zarr_gpu_1pass(input_zarr, n_genes, W, sample_slices,
     return C, mu_self_all, sx_self_all, mu_nbr_all, sn_nbr_all
 
 
-def _pca_sparse_cov_gpu_1pass_asym(X_csr_self, X_csr_nbr, W, lambda_val,
+def _pca_gram_gpu_asym(X_csr_self, X_csr_nbr, W, lambda_val,
                                     n_comps, sample_slices,
                                     chunk_size=20_000,
                                     input_zarr=None, n_genes=None, gene_indices=None,
@@ -2413,7 +2413,7 @@ def _pca_sparse_cov_gpu_1pass_asym(X_csr_self, X_csr_nbr, W, lambda_val,
                                     spatial_coords=None, W_agf=None):
     """BANKSY PCA via single-pass GPU covariance + cuSOLVER eigh.
     Requires input_zarr (zarr-streaming mode only). Fuses stats + covariance into
-    one zarr read per sample. Recovery step identical to sparse_cov_gpu.
+    one zarr read per sample. Recovery step identical to gram_gpu.
     Oversized samples (nnz > max_tile_nnz) are automatically spatially tiled on GPU.
     When W_agf is not None, adds the M=1 AGF block (3g features total).
     """
@@ -2423,7 +2423,7 @@ def _pca_sparse_cov_gpu_1pass_asym(X_csr_self, X_csr_nbr, W, lambda_val,
     from rmm.allocators.cupy import rmm_cupy_allocator
 
     if input_zarr is None:
-        raise ValueError("sparse_cov_gpu_1pass requires input_zarr")
+        raise ValueError("gram_gpu requires input_zarr")
 
     import os as _os
     _use_pool   = _os.environ.get('BANKSY_RMM_POOL', 'false').lower() == 'true'
@@ -2445,7 +2445,7 @@ def _pca_sparse_cov_gpu_1pass_asym(X_csr_self, X_csr_nbr, W, lambda_val,
 
     print(f"\n  Building BANKSY covariance ({n_feat}×{n_feat}) GPU 1-pass ...", flush=True)
     _mon_cov = MemMonitor(interval=0.5).start()
-    cov_result = _build_banksy_cov_zarr_gpu_1pass(
+    cov_result = _build_banksy_cov_zarr_gpu(
         input_zarr, n_genes, W, sample_slices,
         lambda_val, chunk_size, gene_indices=gene_indices,
         max_tile_nnz=max_tile_nnz, n_tiles=n_tiles, spatial_coords=spatial_coords,
@@ -2922,8 +2922,8 @@ def run_banksy_pca(adata, W,
     if zscore not in ('global', 'per_batch'):
         raise ValueError(f"zscore must be 'global' or 'per_batch', got '{zscore}'")
     if W_agf is not None:
-        _agf_solvers = ('sparse_cov_gpu', 'sparse_cov_gpu_1pass',
-                        'sparse_cov_cpu', 'sparse_cov_cpu_1pass')
+        _agf_solvers = ('gram_gpu', 'gram_gpu',
+                        'gram_cpu', 'gram_cpu')
         if solver not in _agf_solvers:
             raise NotImplementedError(
                 f"W_agf (M=1 AGF) requires solver in {_agf_solvers}, got '{solver}'"
@@ -2934,15 +2934,14 @@ def run_banksy_pca(adata, W,
     spatial_coords = (np.asarray(adata.obsm['spatial'])
                       if 'spatial' in adata.obsm else None)
 
-    # 1-pass solvers absorb stats computation — no separate stats pass needed.
-    _1pass_solvers = ('sparse_cov_cpu_1pass', 'sparse_cov_gpu_1pass',
-                      'sparse_cov_cpu', 'sparse_cov_gpu')
+    # gram solvers absorb stats computation — no separate stats pass needed.
+    _gram_solvers = ('gram_cpu', 'gram_gpu')
 
     # When input_zarr is set for dask_{cpu,gpu}, X is never loaded into RAM.
     # Covers both per_batch (persample_zarr_v2) and global (global_zarr) paths.
     _use_zarr_x = (input_zarr is not None
-                   and solver in ('dask_cpu', 'dask_gpu', 'sparse_cov_cpu', 'sparse_cov_gpu',
-                                  'sparse_cov_cpu_1pass', 'sparse_cov_gpu_1pass'))
+                   and solver in ('dask_cpu', 'dask_gpu', 'gram_cpu', 'gram_gpu',
+                                  'gram_cpu', 'gram_gpu'))
 
     if _use_zarr_x:
         import zarr as _zarr_mod
@@ -3020,7 +3019,7 @@ def run_banksy_pca(adata, W,
             )
         sample_slices = _get_sample_slices(adata, batch_key)
         n_samples     = len(sample_slices)
-        if solver in _1pass_solvers:
+        if solver in _gram_solvers:
             print(f"1-pass solver: skipping separate stats pass ({n_samples} samples) ...",
                   flush=True)
         else:
@@ -3074,10 +3073,10 @@ def run_banksy_pca(adata, W,
             input_zarr=input_zarr, gene_indices=gene_indices,
         )
 
-    if solver == 'sparse_cov_cpu':
+    if solver == 'gram_cpu':
         if zscore != 'per_batch':
-            raise ValueError("sparse_cov_cpu only supports zscore='per_batch'")
-        return _pca_sparse_cov_cpu_1pass_asym(
+            raise ValueError("gram_cpu only supports zscore='per_batch'")
+        return _pca_gram_cpu_asym(
             X_csr_self, X_csr_nbr, W, lambda_val,
             n_comps, sample_slices,
             chunk_size=chunk_size, fp_dtype=_fp,
@@ -3087,10 +3086,10 @@ def run_banksy_pca(adata, W,
             W_agf=W_agf,
         )
 
-    if solver == 'sparse_cov_gpu':
+    if solver == 'gram_gpu':
         if zscore != 'per_batch':
-            raise ValueError("sparse_cov_gpu only supports zscore='per_batch'")
-        return _pca_sparse_cov_gpu_1pass_asym(
+            raise ValueError("gram_gpu only supports zscore='per_batch'")
+        return _pca_gram_gpu_asym(
             X_csr_self, X_csr_nbr, W, lambda_val,
             n_comps, sample_slices,
             chunk_size=chunk_size,
@@ -3102,10 +3101,10 @@ def run_banksy_pca(adata, W,
             W_agf=W_agf,
         )
 
-    if solver == 'sparse_cov_cpu_1pass':
+    if solver == 'gram_cpu':
         if zscore != 'per_batch':
-            raise ValueError("sparse_cov_cpu_1pass only supports zscore='per_batch'")
-        return _pca_sparse_cov_cpu_1pass_asym(
+            raise ValueError("gram_cpu only supports zscore='per_batch'")
+        return _pca_gram_cpu_asym(
             X_csr_self, X_csr_nbr, W, lambda_val,
             n_comps, sample_slices,
             chunk_size=chunk_size, fp_dtype=_fp,
@@ -3115,10 +3114,10 @@ def run_banksy_pca(adata, W,
             W_agf=W_agf,
         )
 
-    if solver == 'sparse_cov_gpu_1pass':
+    if solver == 'gram_gpu':
         if zscore != 'per_batch':
-            raise ValueError("sparse_cov_gpu_1pass only supports zscore='per_batch'")
-        return _pca_sparse_cov_gpu_1pass_asym(
+            raise ValueError("gram_gpu only supports zscore='per_batch'")
+        return _pca_gram_gpu_asym(
             X_csr_self, X_csr_nbr, W, lambda_val,
             n_comps, sample_slices,
             chunk_size=chunk_size,

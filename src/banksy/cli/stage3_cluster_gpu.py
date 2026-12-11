@@ -169,8 +169,8 @@ if __name__ == '__main__':
     parser.add_argument('--resume', action='store_true',
                         help='Skip stages whose outputs already exist in stacked.zarr.')
     parser.add_argument('--solver', default='linop_gpu',
-                        choices=['linop_gpu', 'dask_gpu', 'sparse_cov_gpu',
-                                 'linop_cpu', 'dask_cpu', 'sparse_cov_cpu'],
+                        choices=['linop_gpu', 'dask_gpu', 'gram_gpu',
+                                 'linop_cpu', 'dask_cpu', 'gram_cpu'],
                         help='BANKSY PCA solver. Default linop_gpu. The CPU '
                              'solvers are accepted so this script can be run '
                              'end-to-end on a node without a GPU for the PCA '
