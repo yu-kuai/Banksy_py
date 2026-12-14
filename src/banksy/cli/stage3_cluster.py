@@ -628,9 +628,14 @@ if __name__ == '__main__':
             if 'sample' not in _obs_full.columns:
                 _obs_full['sample'] = (_obs_full.index.str
                                        .rsplit('_', n=1).str[-1])
+            # var must carry the real gene names: run_banksy_pca resolves
+            # genes_self against adata.var_names. X stays 0-nnz, so widening
+            # it from 1 to n_genes columns costs nothing.
             adata_w = ad.AnnData(
-                X=sp.csr_matrix((len(_obs_full), 1), dtype=np.float32),
-                obs=_obs_full)
+                X=sp.csr_matrix((len(_obs_full), len(var_load)),
+                                dtype=np.float32),
+                obs=_obs_full,
+                var=var_load.copy())
             adata_w.obsm['spatial'] = _spatial_full
             del _obs_full, _spatial_full; gc.collect()
             if subset_idx.max() >= adata_w.n_obs:
@@ -752,19 +757,14 @@ if __name__ == '__main__':
         # stroma. The neighbour half still spans every gene in the panel.
         # ------------------------------------------------------------------
         genes_self = None
-        if args.n_hvg_self and use_zarr_stream:
+        # gram_cpu / gram_gpu resolve genes_self into column positions
+        # inside the one matrix they load per sample, so asymmetric
+        # HVG-self works there. dask_* still cannot.
+        if (args.n_hvg_self and use_zarr_stream
+                and args.solver not in ('gram_gpu', 'gram_cpu')):
             raise RuntimeError(
-                f"--n_hvg_self {args.n_hvg_self} asks for an ASYMMETRIC BANKSY "
-                f"(HVGs in the self half, all genes in the neighbour half), but "
-                f"--solver {args.solver} streams X from zarr and applies a gene "
-                f"subset to BOTH halves. Pick one:\n"
-                f"  (a) drop --n_hvg_self  -> symmetric full panel, "
-                f"n_self = n_nbr = all genes (what gram_gpu actually ran "
-                f"before this guard existed);\n"
-                f"  (b) --solver linop_gpu / linop_cpu -> true asymmetric "
-                f"HVG-self, at in-memory X cost;\n"
-                f"  (c) add --hvg_symmetric to rank HVGs and apply them to "
-                f"both halves (not yet implemented).")
+                f"--n_hvg_self {args.n_hvg_self} with zarr streaming is "
+                f"supported for gram_gpu and gram_cpu, not {args.solver}")
         if args.n_hvg_self:
             print(f"\n  Selecting {args.n_hvg_self} HVGs for the self half "
                   f"(flavor={args.hvg_flavor}) ...", flush=True)
