@@ -222,6 +222,44 @@ def test_subset_linop_cpu_parity(svd_s):
     assert _subspace_sin_theta(emb, emb_ref) < 1e-4
 
 
+def test_subset_linop_cpu_global_parity():
+    """zscore='global' + subset_idx.
+
+    Regression test: the global mean/std were computed on the FULL adata
+    while the solver sliced X[subset_idx] and W[subset_idx], so the data
+    were centred on cohort means that did not describe the cells being
+    embedded. The brute-force reference derives both from the kept cells.
+    """
+    adata, subset_idx = _make_synthetic_adata()
+    W0 = build_W_block(adata, batch_key='sample', num_neighbours=8)
+    X = np.asarray(adata.X.todense(), dtype=np.float64)
+    lam = 0.2
+
+    # reference: z-score over the KEPT cells, neighbour block from W's kept
+    # ROWS against the FULL X (halo preserved)
+    Xs = X[subset_idx]
+    H0 = np.asarray((W0[subset_idx] @ sp.csr_matrix(X)).todense(), dtype=np.float64)
+
+    def _zg(M):
+        mu = M.mean(axis=0)
+        sd = M.std(axis=0)
+        return (M - mu) / (sd + 1e-10)
+
+    B = np.hstack([_zg(Xs) * np.sqrt(1.0 - lam), _zg(H0) * np.sqrt(lam)])
+    C = B.T @ B
+    w, V = np.linalg.eigh(C)
+    order = np.argsort(w)[::-1][:10]
+    emb_ref = B @ V[:, order]
+
+    emb, ev, evr = run_banksy_pca(adata, W0, lambda_val=lam, n_comps=10,
+                                  zscore='global', solver='linop_cpu',
+                                  subset_idx=subset_idx)
+    assert emb.shape == (len(subset_idx), 10)
+    assert np.allclose(ev, np.maximum(w[order], 0.0) / len(subset_idx),
+                       rtol=1e-4, atol=1e-5)
+    assert _subspace_sin_theta(emb, emb_ref) < 1e-4
+
+
 @pytest.mark.skipif(True, reason="run on a GPU node; see submit_test_subset_gpu.sbatch")
 def test_subset_gram_gpu_parity(tmp_path):
     adata, subset_idx = _make_synthetic_adata()
@@ -286,6 +324,8 @@ if __name__ == '__main__':
     with tempfile.TemporaryDirectory() as td:
         import pathlib
         tp = pathlib.Path(td)
+        for _d in ('a', 'b', 'g'):          # write_zarr may not mkdir parents
+            (tp / _d).mkdir(parents=True, exist_ok=True)
         ok &= _run("sensitivity: cutting columns is detectable",
                    test_subset_sensitivity_cutting_columns_is_detectable)
         ok &= _run("pre-cut W is rejected", test_subset_rejects_precut_W)
@@ -296,6 +336,8 @@ if __name__ == '__main__':
         for svd_s in ('propack', 'bbt_arpack'):
             ok &= _run(f"linop_cpu parity [{svd_s}]",
                        test_subset_linop_cpu_parity, svd_s)
+        ok &= _run("linop_cpu parity [zscore=global]",
+                   test_subset_linop_cpu_global_parity)
         if os.environ.get('BANKSY_TEST_GPU', '0') == '1':
             ok &= _run("gram_gpu parity (AGF x tiling)",
                        test_subset_gram_gpu_parity, tp / "g")

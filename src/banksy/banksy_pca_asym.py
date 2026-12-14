@@ -939,12 +939,9 @@ def _pca_linop_cpu_asym(X_csr_self, X_csr_nbr, W, lambda_val,
             _, keep_locals, sub_slices, _ = _partition_subset_by_sample(
                 sample_slices, subset_idx)
 
-    # Wt is only used by the 'global' branch; in subset mode it is built
-    # from W's kept rows, so Wt_op is (n_full x n_cells_out).
-    if subset_idx is None or zscore != 'global':
-        Wt = sparse.csr_matrix(W.T).astype(fp_dtype, copy=False)
-    else:
-        Wt = None
+    # Wt is built inside the 'global' branch only. per_batch uses per-sample
+    # Wt_blocks and never reads a global transpose; materialising one costs
+    # ~12-25 GB at 80-100M cells for nothing.
 
     if zscore == 'global':
         sx         = (X_std    + 1e-10).astype(fp_dtype)
@@ -955,7 +952,9 @@ def _pca_linop_cpu_asym(X_csr_self, X_csr_nbr, W, lambda_val,
         nbr_mean_f = nbr_mean.astype(fp_dtype)
 
         if subset_idx is None:
-            X_self_op, W_op, Wt_op = X_csr_self, W, Wt
+            X_self_op = X_csr_self
+            W_op      = W
+            Wt_op     = sparse.csr_matrix(W.T).astype(fp_dtype, copy=False)
         else:
             X_self_op = X_csr_self[subset_idx]                 # out x n_self
             W_op      = W[subset_idx].astype(fp_dtype, copy=False)  # out x n_full
@@ -2893,11 +2892,15 @@ def _pca_gram_gpu_asym(X_csr_self, X_csr_nbr, W, lambda_val,
             row_of_local   = np.full(n_s_full, -1, dtype=np.int64)
             row_of_local[keep_s] = np.arange(out_lo, out_hi, dtype=np.int64)
 
+        # Extracted once per sample and reused by both the pack below and
+        # the AGF recovery branch (it used to be built twice).
+        W1_s_cpu = (_csr_diag_block(W_agf, start, end)
+                    if W_agf is not None else None)
+
         X_pack = W0_pack = W1_pack = None
         if keep_s is not None and (n_tiles is None or n_tiles <= 1):
             X_pack, W0_pack, W1_pack = _build_tile_csr(
-                X_s_cpu, W_s_cpu, keep_s,
-                _csr_diag_block(W_agf, start, end) if W_agf is not None else None)
+                X_s_cpu, W_s_cpu, keep_s, W1_s_cpu)
             needs_tiling = (
                 (X_pack.nnz > max_tile_nnz)
                 or (X_pack.nnz >= np.iinfo(np.int32).max)
@@ -2968,8 +2971,7 @@ def _pca_gram_gpu_asym(X_csr_self, X_csr_nbr, W, lambda_val,
                 del X_s_cpu, W_s_cpu
 
         else:
-            # M=1 AGF recovery
-            W1_s_cpu = _csr_diag_block(W_agf, start, end)
+            # M=1 AGF recovery (W1_s_cpu bound at the top of the loop)
             mu_a_s   = cp.asarray(mu_agf_all[s])
             sa_s     = cp.asarray(sa_agf_all[s])
             U3s      = U3_gpu / sa_s[:, None]
@@ -3070,13 +3072,16 @@ def _pca_linop_gpu_asym(X_csr_self, X_csr_nbr, W, lambda_val,
             _, keep_locals, sub_slices, _ = _partition_subset_by_sample(
                 sample_slices, subset_idx)
 
-    print("  Transferring W to GPU ...", flush=True)
-    _W_rows    = W if subset_idx is None else W[subset_idx]   # ROWS ONLY
-    W_gpu      = csp.csr_matrix(_W_rows.astype(np_dtype))
-    Wt_gpu     = csp.csr_matrix(W_gpu.T)
-    del _W_rows
-
     if zscore == 'global':
+        # W_gpu / Wt_gpu are read only here. per_batch uses per-sample
+        # W_gpu_blocks / Wt_gpu_blocks, so uploading a global copy there
+        # doubles W's VRAM for nothing.
+        print("  Transferring W to GPU ...", flush=True)
+        _W_rows    = W if subset_idx is None else W[subset_idx]   # ROWS ONLY
+        W_gpu      = csp.csr_matrix(_W_rows.astype(np_dtype))
+        Wt_gpu     = csp.csr_matrix(W_gpu.T)
+        del _W_rows
+
         print("  Transferring X to GPU (global mode) ...", flush=True)
         X_self_gpu = csp.csr_matrix(
             (X_csr_self if subset_idx is None
@@ -3172,9 +3177,9 @@ def _pca_linop_gpu_asym(X_csr_self, X_csr_nbr, W, lambda_val,
     _, S, Vt = cu_svds(M_op, k=n_comps)
     _monitor.stop()
 
-    del M_op, W_gpu, Wt_gpu
+    del M_op
     if zscore == 'global':
-        del X_self_gpu, X_nbr_gpu
+        del W_gpu, Wt_gpu, X_self_gpu, X_nbr_gpu
         del sx, sn, mu_over_sx, mu_over_sn, X_mean_g, nbr_mean_g
     else:
         del X_self_gpu_blocks, X_nbr_gpu_blocks, W_gpu_blocks, Wt_gpu_blocks
@@ -3558,10 +3563,19 @@ def run_banksy_pca(adata, W,
             )
         else:
             print("Computing X_self mean/std (global) ...", flush=True)
-            X_mean, X_std = _sparse_mean_std(X_csr_self)
+            # In subset mode the global statistics must describe the cells
+            # being embedded, not the whole cohort: the linop solvers slice
+            # X_csr_self[subset_idx] and W[subset_idx] in global mode, so
+            # centring them on full-object means would be inconsistent.
+            # W's ROWS only -- _nbr_mean_std divides by W.shape[0], and the
+            # columns must stay to keep the halo in H0.
+            X_mean, X_std = _sparse_mean_std(
+                X_csr_self if subset_idx is None else X_csr_self[subset_idx])
             print(f"Streaming H0_nbr mean/std (global, chunk_size={chunk_size}) ...",
                   flush=True)
-            nbr_mean, nbr_std = _nbr_mean_std(W, X_csr_nbr, chunk_size)
+            nbr_mean, nbr_std = _nbr_mean_std(
+                W if subset_idx is None else W[subset_idx], X_csr_nbr,
+                chunk_size)
     else:
         if batch_key not in adata.obs.columns:
             raise ValueError(
