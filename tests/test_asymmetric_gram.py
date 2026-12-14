@@ -121,25 +121,34 @@ def test_asymmetric_gram_gpu_parity(tmp_path):
     adata.write_zarr(zarr_path)
 
     genes_self = [f"g{j}" for j in [0, 2, 5, 7, 9, 11, 14, 16, 19, 22]]
-    for use_agf in (False, True):
-        W_agf = W1 if use_agf else None
-        for sub in (None, subset_idx):
-            emb_ref, ev_ref, evr_ref = run_banksy_pca(
-                adata, W0, genes_self=genes_self, genes_nbr=None,
-                lambda_val=0.2, n_comps=8, zscore='per_batch',
-                solver='gram_cpu', W_agf=W_agf, subset_idx=sub,
-            )
-            for n_tiles in (None, 3):
-                emb, ev, evr = run_banksy_pca(
-                    adata, W0, genes_self=genes_self, genes_nbr=None,
+    # genes_nbr=None  -> nbr_rel is None, the --n_hvg_self production case.
+    # genes_nbr=range -> nbr_rel is a strict subset of the loaded union, so
+    #   the builders narrow X to n_nbr while recovery must keep n_load. That
+    #   asymmetry is what the CPU test covers and the GPU one previously did
+    #   not, which is why two width bugs went unseen here.
+    for genes_nbr in (None, [f"g{j}" for j in range(5, 20)]):
+        for use_agf in (False, True):
+            W_agf = W1 if use_agf else None
+            for sub in (None, subset_idx):
+                emb_ref, ev_ref, evr_ref = run_banksy_pca(
+                    adata, W0, genes_self=genes_self, genes_nbr=genes_nbr,
                     lambda_val=0.2, n_comps=8, zscore='per_batch',
-                    solver='gram_gpu', input_zarr=zarr_path,
-                    W_agf=W_agf, n_tiles=n_tiles, subset_idx=sub,
+                    solver='gram_cpu', W_agf=W_agf, subset_idx=sub,
                 )
-                assert emb.shape == emb_ref.shape
-                assert np.allclose(ev,  ev_ref,  rtol=1e-4, atol=1e-4)
-                assert np.allclose(evr, evr_ref, rtol=1e-4, atol=1e-4)
-                assert _subspace_sin_theta(emb, emb_ref) < 1e-3
+                for n_tiles in (None, 3):
+                    emb, ev, evr = run_banksy_pca(
+                        adata, W0, genes_self=genes_self, genes_nbr=genes_nbr,
+                        lambda_val=0.2, n_comps=8, zscore='per_batch',
+                        solver='gram_gpu', input_zarr=zarr_path,
+                        W_agf=W_agf, n_tiles=n_tiles, subset_idx=sub,
+                    )
+                    tag = (f"nbr={'None' if genes_nbr is None else 'subset'} "
+                           f"agf={use_agf} sub={sub is not None} "
+                           f"tiles={n_tiles}")
+                    assert emb.shape == emb_ref.shape, tag
+                    assert np.allclose(ev,  ev_ref,  rtol=1e-4, atol=1e-4), tag
+                    assert np.allclose(evr, evr_ref, rtol=1e-4, atol=1e-4), tag
+                    assert _subspace_sin_theta(emb, emb_ref) < 1e-3, tag
 
 if __name__ == '__main__':
     import sys, tempfile, pathlib, traceback

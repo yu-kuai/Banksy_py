@@ -2628,9 +2628,12 @@ def _build_banksy_cov_zarr_gpu_agf(input_zarr, n_genes, W, W_agf, sample_slices,
     scale_h0  = float(np.sqrt((2.0 / 3.0) * lambda_val))
     scale_a   = float(np.sqrt((1.0 / 3.0) * lambda_val))
 
-    C_gpu = cp.zeros((n_feat, n_feat), dtype=cp.float32)
     n_keep_all = np.empty(n_samp, dtype=np.int64)
     _is_global = (zscore == 'global')
+    # In global mode C_gpu is untouched until the post-loop merge, so it is
+    # allocated there instead of sitting beside the fp64 G blocks all loop.
+    C_gpu = (None if _is_global
+             else cp.zeros((n_feat, n_feat), dtype=cp.float32))
     if _is_global:
         # Unscaled centered scatters per block, merged after the loop (Chan).
         G = {'ss': cp.zeros((n_self, n_self), dtype=cp.float64),
@@ -2700,13 +2703,20 @@ def _build_banksy_cov_zarr_gpu_agf(input_zarr, n_genes, W, W_agf, sample_slices,
                 X_s_gpu = _upload_csr_int32_gpu(X_pack);  del X_pack
                 W0_gpu  = _upload_csr_int32_gpu(W0_pack); del W0_pack
                 W1_re_gpu, W1_im_gpu = _upload_w1_split_gpu(W1_pack); del W1_pack
-                core_nnz = int(X_s_gpu.indptr[n_keep].get())
-                X_core_gpu = csp.csr_matrix(
-                    (X_s_gpu.data[:core_nnz],
-                     X_s_gpu.indices[:core_nnz],
-                     X_s_gpu.indptr[:n_keep + 1]),
-                    shape=(n_keep, n_self),
-                )
+                # Only needed as the self matrix, i.e. when the self block
+                # reuses the neighbour genes. With asymmetric gene sets
+                # X_self_cpu supplies it instead, so skip the allocation --
+                # and with it any chance of mislabelling this width.
+                if X_self_cpu is None:
+                    core_nnz = int(X_s_gpu.indptr[n_keep].get())
+                    X_core_gpu = csp.csr_matrix(
+                        (X_s_gpu.data[:core_nnz],
+                         X_s_gpu.indices[:core_nnz],
+                         X_s_gpu.indptr[:n_keep + 1]),
+                        shape=(n_keep, n_nbr),   # == n_self in this branch
+                    )
+                else:
+                    X_core_gpu = None
 
             if X_self_cpu is not None:
                 X_self_gpu = _upload_csr_int32_gpu(X_self_cpu); del X_self_cpu
@@ -2811,7 +2821,7 @@ def _build_banksy_cov_zarr_gpu_agf(input_zarr, n_genes, W, W_agf, sample_slices,
                         (X_tile_gpu.data[:core_nnz],
                          X_tile_gpu.indices[:core_nnz],
                          X_tile_gpu.indptr[:n_core + 1]),
-                        shape=(n_core, n_self),
+                        shape=(n_core, n_nbr),   # X_s_gpu width, not n_self
                     )
                 else:
                     _r = core if _row_of is None else _row_of[core]
@@ -2916,15 +2926,20 @@ def _build_banksy_cov_zarr_gpu_agf(input_zarr, n_genes, W, W_agf, sample_slices,
         sn_g = _std_from_scatter(cp.asnumpy(cp.diag(G['hh'])), n_total)
         sa_g = _std_from_scatter(cp.asnumpy(cp.diag(G['aa'])), n_total)
         gx, gn, ga = cp.asarray(sx_g), cp.asarray(sn_g), cp.asarray(sa_g)
-        def _sc(M, r, c):
-            return ((M / r[:, None]) / c[None, :]).astype(cp.float32)
-        C_gpu[:n_self, :n_self]                          += _sc(G['ss'], gx, gx)
-        C_gpu[:n_self, n_self:n_self+n_nbr]              += _sc(G['sh'], gx, gn)
-        C_gpu[:n_self, n_self+n_nbr:]                    += _sc(G['sa'], gx, ga)
-        C_gpu[n_self:n_self+n_nbr, n_self:n_self+n_nbr]  += _sc(G['hh'], gn, gn)
-        C_gpu[n_self:n_self+n_nbr, n_self+n_nbr:]        += _sc(G['ha'], gn, ga)
-        C_gpu[n_self+n_nbr:, n_self+n_nbr:]              += _sc(G['aa'], ga, ga)
+        C_gpu = cp.zeros((n_feat, n_feat), dtype=cp.float32)
+
+        def _fill(dst, key, r, c):
+            dst[...] = ((G[key] / r[:, None]) / c[None, :]).astype(cp.float32)
+            del G[key]                       # free each fp64 block immediately
+
+        _fill(C_gpu[:n_self, :n_self],                         'ss', gx, gx)
+        _fill(C_gpu[:n_self, n_self:n_self+n_nbr],             'sh', gx, gn)
+        _fill(C_gpu[:n_self, n_self+n_nbr:],                   'sa', gx, ga)
+        _fill(C_gpu[n_self:n_self+n_nbr, n_self:n_self+n_nbr], 'hh', gn, gn)
+        _fill(C_gpu[n_self:n_self+n_nbr, n_self+n_nbr:],       'ha', gn, ga)
+        _fill(C_gpu[n_self+n_nbr:, n_self+n_nbr:],             'aa', ga, ga)
         del G
+        cp.get_default_memory_pool().free_all_blocks()
         mu_self_all[:] = mu_x_g.astype(np.float32)
         sx_self_all[:] = sx_g.astype(np.float32)
         mu_nbr_all[:]  = mu_n_g.astype(np.float32)
@@ -2996,12 +3011,17 @@ def _build_banksy_cov_zarr_gpu(input_zarr, n_genes, W, sample_slices,
     scale_own = float(np.sqrt(1.0 - lambda_val))
     scale_nbr = float(np.sqrt(lambda_val))
 
-    C_ss = cp.zeros((n_self, n_self), dtype=cp.float32)
-    C_sh = cp.zeros((n_self, n_nbr),  dtype=cp.float32)
-    C_hh = cp.zeros((n_nbr,  n_nbr),  dtype=cp.float32)
     n_keep_all = np.empty(n_samp, dtype=np.int64)
     _is_global = (zscore == 'global')
-    if _is_global:
+    if not _is_global:
+        C_ss = cp.zeros((n_self, n_self), dtype=cp.float32)
+        C_sh = cp.zeros((n_self, n_nbr),  dtype=cp.float32)
+        C_hh = cp.zeros((n_nbr,  n_nbr),  dtype=cp.float32)
+    else:
+        # C_* are untouched until the post-loop merge, so allocating them now
+        # would just hold fp32 VRAM beside the fp64 G accumulators for the
+        # whole loop, next to the per-tile buffers. Built from G instead.
+        C_ss = C_sh = C_hh = None
         # Unscaled centered scatters, float64: entries are ~n*cov, so fp32
         # would drop low bits before the Chan merge. n_feat^2 only.
         G_ss = cp.zeros((n_self, n_self), dtype=cp.float64)
@@ -3071,13 +3091,20 @@ def _build_banksy_cov_zarr_gpu(input_zarr, n_genes, W, sample_slices,
                 # W_pack is (n_keep, len(read)) so H0 still sees the halo.
                 X_s_gpu = _upload_csr_int32_gpu(X_pack); del X_pack
                 W_s_gpu = _upload_csr_int32_gpu(W_pack); del W_pack
-                core_nnz = int(X_s_gpu.indptr[n_keep].get())
-                X_core_gpu = csp.csr_matrix(
-                    (X_s_gpu.data[:core_nnz],
-                     X_s_gpu.indices[:core_nnz],
-                     X_s_gpu.indptr[:n_keep + 1]),
-                    shape=(n_keep, n_self),
-                )
+                # Only needed as the self matrix, i.e. when the self block
+                # reuses the neighbour genes. With asymmetric gene sets
+                # X_self_cpu supplies it instead, so skip the allocation --
+                # and with it any chance of mislabelling this width.
+                if X_self_cpu is None:
+                    core_nnz = int(X_s_gpu.indptr[n_keep].get())
+                    X_core_gpu = csp.csr_matrix(
+                        (X_s_gpu.data[:core_nnz],
+                         X_s_gpu.indices[:core_nnz],
+                         X_s_gpu.indptr[:n_keep + 1]),
+                        shape=(n_keep, n_nbr),   # == n_self in this branch
+                    )
+                else:
+                    X_core_gpu = None
 
             if X_self_cpu is not None:
                 X_self_gpu = _upload_csr_int32_gpu(X_self_cpu); del X_self_cpu
@@ -3183,7 +3210,7 @@ def _build_banksy_cov_zarr_gpu(input_zarr, n_genes, W, sample_slices,
                         (X_tile_gpu.data[:core_nnz],
                          X_tile_gpu.indices[:core_nnz],
                          X_tile_gpu.indptr[:n_core + 1]),
-                        shape=(n_core, n_self),
+                        shape=(n_core, n_nbr),   # X_s_gpu width, not n_self
                     )
                 else:
                     _r = core if _row_of is None else _row_of[core]
@@ -3253,10 +3280,14 @@ def _build_banksy_cov_zarr_gpu(input_zarr, n_genes, W, sample_slices,
         sx_g = _std_from_scatter(cp.asnumpy(cp.diag(G_ss)), n_total)
         sn_g = _std_from_scatter(cp.asnumpy(cp.diag(G_hh)), n_total)
         sx_g_gpu = cp.asarray(sx_g); sn_g_gpu = cp.asarray(sn_g)
-        C_ss += ((G_ss / sx_g_gpu[:, None]) / sx_g_gpu[None, :]).astype(cp.float32)
-        C_sh += ((G_sh / sx_g_gpu[:, None]) / sn_g_gpu[None, :]).astype(cp.float32)
-        C_hh += ((G_hh / sn_g_gpu[:, None]) / sn_g_gpu[None, :]).astype(cp.float32)
-        del G_ss, G_sh, G_hh
+        # One at a time, freeing each fp64 block as its fp32 image is made.
+        C_ss = ((G_ss / sx_g_gpu[:, None]) / sx_g_gpu[None, :]).astype(cp.float32)
+        del G_ss
+        C_sh = ((G_sh / sx_g_gpu[:, None]) / sn_g_gpu[None, :]).astype(cp.float32)
+        del G_sh
+        C_hh = ((G_hh / sn_g_gpu[:, None]) / sn_g_gpu[None, :]).astype(cp.float32)
+        del G_hh
+        cp.get_default_memory_pool().free_all_blocks()
         mu_self_all[:] = mu_x_g.astype(np.float32)
         sx_self_all[:] = sx_g.astype(np.float32)
         mu_nbr_all[:]  = mu_n_g.astype(np.float32)
@@ -3420,8 +3451,11 @@ def _pca_gram_gpu_asym(X_csr_self, X_csr_nbr, W, lambda_val,
         if X_self_cpu is not None and keep_s is not None:
             _self_row_of = np.full(end - start, -1, dtype=np.int64)
             _self_row_of[keep_s] = np.arange(len(keep_s), dtype=np.int64)
-        if nbr_rel is not None:
-            X_s_cpu = X_s_cpu[:, nbr_rel]
+        # NB: X_s_cpu is deliberately NOT narrowed to nbr_rel here. Recovery
+        # keeps the full loaded width n_load and projects with zero-padded
+        # U1s / U2s, so that one uploaded matrix serves both halves. Narrowing
+        # it would break the X_core_gpu shapes and the a_c[:, nbr_rel] slice.
+        # The covariance builders DO narrow; recovery must not.
         W_s_cpu  = _csr_diag_block(W, start, end)
         coords_s = spatial_coords[start:end] if spatial_coords is not None else None
 
