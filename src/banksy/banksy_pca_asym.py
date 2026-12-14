@@ -65,7 +65,6 @@ _proc = psutil.Process(os.getpid())
 _t0   = time.time()
 
 SOLVERS = ('linop_cpu', 'linop_gpu', 'dask_cpu', 'dask_gpu',
-           'gram_cpu', 'gram_gpu',
            'gram_cpu', 'gram_gpu')
 
 
@@ -190,8 +189,122 @@ def _get_sample_slices(adata, batch_key):
     return list(zip(starts.tolist(), ends.tolist()))
 
 
-def _per_batch_stats(X_csr_self, X_csr_nbr, W, sample_slices, chunk_size):
-    """Compute per-sample mean/std for X_self and H0_nbr = W_s @ X_nbr_s."""
+def _normalize_subset_idx(subset_idx, n_full):
+    """Validate and normalise subset_idx to a strictly increasing int64 array.
+
+    Strictly increasing is required, not merely a set: the per-sample
+    partition below uses np.searchsorted, and the output rows must stay
+    contiguous per sample and aligned 1-to-1 with the caller's obs order.
+    """
+    if subset_idx is None:
+        return None
+    idx = np.asarray(subset_idx)
+    if idx.dtype == bool:
+        if idx.ndim != 1 or len(idx) != n_full:
+            raise ValueError(
+                f"Boolean subset_idx must have shape ({n_full},), got {idx.shape}"
+            )
+        idx = np.flatnonzero(idx).astype(np.int64)
+    else:
+        idx = np.asarray(idx, dtype=np.int64).ravel()
+        if len(idx) == 0:
+            raise ValueError("subset_idx is empty")
+        if idx[0] < 0 or idx[-1] >= n_full or np.any(idx < 0) or np.any(idx >= n_full):
+            raise IndexError(
+                f"subset_idx values must lie in [0, {n_full}), "
+                f"got min={idx.min()}, max={idx.max()}"
+            )
+        if len(idx) > 1 and np.any(idx[1:] <= idx[:-1]):
+            raise ValueError(
+                "subset_idx must be strictly increasing (sorted, unique) so "
+                "subset rows remain contiguous per sample and aligned with obs"
+            )
+    if len(idx) == 0:
+        raise ValueError("subset_idx selected 0 cells")
+    return idx
+
+
+def _partition_subset_by_sample(sample_slices, subset_idx):
+    """Map full-object subset_idx into per-sample local indices and output slices.
+
+    The neighbourhood contract lives here: keep_locals[s] indexes rows of the
+    FULL sample block, so callers slice W_s[keep_s] (rows only) and leave the
+    columns alone. Cells filtered out in a previous round therefore still
+    contribute their expression to H0 = W_s[keep_s] @ X_s, while every
+    statistic is divided by len(keep_s).
+
+    Returns
+    -------
+    active_slices : list of (start_full, end_full)
+        Only samples with at least 1 kept cell.
+    keep_locals : list of ndarray[int64] or None
+        Local indices in [0, end_full - start_full) for each active sample.
+        None entries when subset_idx is None.
+    sub_slices : list of (sub_start, sub_end)
+        Contiguous output slices in [0, n_cells_out) for each active sample.
+    n_cells_out : int
+        Total output rows (= len(subset_idx), else n_full).
+    """
+    if subset_idx is None:
+        return (
+            sample_slices,
+            [None] * len(sample_slices),
+            sample_slices,
+            sample_slices[-1][1] if sample_slices else 0,
+        )
+
+    active_slices = []
+    keep_locals   = []
+    sub_slices    = []
+    for start, end in sample_slices:
+        sub_start = int(np.searchsorted(subset_idx, start, side='left'))
+        sub_end   = int(np.searchsorted(subset_idx, end,   side='left'))
+        if sub_end == sub_start:
+            continue  # sample had 0 cells kept -- skipped entirely
+        active_slices.append((start, end))
+        keep_locals.append((subset_idx[sub_start:sub_end] - start).astype(np.int64))
+        sub_slices.append((sub_start, sub_end))
+
+    n_cells_out = len(subset_idx)
+    if not active_slices:
+        raise ValueError("subset_idx matched 0 cells across all sample_slices")
+    return active_slices, keep_locals, sub_slices, n_cells_out
+
+
+def _per_batch_total_var(std_self, std_nbr, n_keep_per_sample, lambda_val,
+                         n_cells_out):
+    """trace(C) / n_cells_out, matching the gram solvers bit for bit.
+
+    gram normalises each sample's block by sx = (std if std > 0 else 1) + 1e-10
+    while the numerator carries std**2, so a gene contributes
+    n_keep * (std / (std + 1e-10))**2 -- which is n_keep for an informative
+    gene and exactly 0 for one that is constant within that sample. linop
+    previously used the nominal n_self*(1-lambda) + n_nbr*lambda, which
+    overstates total_var (and so understates evr) whenever any gene is
+    constant in any sample.
+
+    std_self / std_nbr must be the RAW per-sample stds, before the
+    `std[std == 0] = 1.0` fix-up.
+    """
+    nk  = np.asarray(n_keep_per_sample, dtype=np.float64)[:, None]
+    rs  = std_self / (std_self + 1e-10)
+    rn  = std_nbr  / (std_nbr  + 1e-10)
+    tr  = ((1.0 - lambda_val) * float((nk * rs ** 2).sum())
+           + lambda_val       * float((nk * rn ** 2).sum()))
+    return tr / float(n_cells_out)
+
+
+def _per_batch_stats(X_csr_self, X_csr_nbr, W, sample_slices, chunk_size,
+                     keep_locals=None):
+    """Compute per-sample mean/std for X_self and H0_nbr = W_s @ X_nbr_s.
+
+    keep_locals : list of per-sample local index arrays (or None entries), or None
+        Subset mode. Statistics are computed over the KEPT cells only, but the
+        neighbour block still uses W's kept rows against the FULL X_nbr_s, so
+        filtered-out neighbours keep contributing to H0.
+
+    Returns (mu_self, std_self, mu_nbr, std_nbr, n_keep_per_sample).
+    """
     n_samples = len(sample_slices)
     n_self    = X_csr_self.shape[1]
     n_nbr     = X_csr_nbr.shape[1]
@@ -202,19 +315,32 @@ def _per_batch_stats(X_csr_self, X_csr_nbr, W, sample_slices, chunk_size):
     std_nbr  = np.ones( (n_samples, n_nbr),   dtype=np.float64)
 
     _nbr_is_self = (X_csr_nbr is X_csr_self)
+    n_keep_per_sample = np.empty(n_samples, dtype=np.int64)
     for s, (start, end) in enumerate(sample_slices):
-        print(f"  [sample {s+1}/{n_samples}] cells {start}:{end}", flush=True)
-        X_s = _csr_row_view(X_csr_self, start, end)
-        mu_self[s], std_self[s] = _sparse_mean_std(X_s)
-        W_s     = W[start:end, start:end]
-        X_nbr_s = X_s if _nbr_is_self else _csr_row_view(X_csr_nbr, start, end)
-        mu_nbr[s], std_nbr[s] = _nbr_mean_std(W_s, X_nbr_s,
+        keep_s = None if keep_locals is None else keep_locals[s]
+        n_keep_per_sample[s] = (end - start) if keep_s is None else len(keep_s)
+        print(f"  [sample {s+1}/{n_samples}] cells {start}:{end}"
+              + ("" if keep_s is None
+                 else f"  (keep={n_keep_per_sample[s]}/{end-start})"), flush=True)
+        X_s      = _csr_row_view(X_csr_self, start, end)
+        X_self_s = X_s if keep_s is None else X_s[keep_s]
+        mu_self[s], std_self[s] = _sparse_mean_std(X_self_s)
+        W_s      = W[start:end, start:end]
+        # ROWS ONLY: W_keep_s is (n_keep, n_s_full) and _nbr_mean_std divides
+        # by W.shape[0], so every statistic lands on n_keep.
+        W_keep_s = W_s if keep_s is None else W_s[keep_s]
+        X_nbr_s  = X_s if _nbr_is_self else _csr_row_view(X_csr_nbr, start, end)
+        mu_nbr[s], std_nbr[s] = _nbr_mean_std(W_keep_s, X_nbr_s,
                                                chunk_size=chunk_size,
                                                verbose=False)
 
+    # raw stds captured before the zero fix-up, for exact total_var
+    std_self_raw = std_self.copy()
+    std_nbr_raw  = std_nbr.copy()
     std_self[std_self == 0] = 1.0
     std_nbr[ std_nbr  == 0] = 1.0
-    return mu_self, std_self, mu_nbr, std_nbr
+    return (mu_self, std_self, mu_nbr, std_nbr,
+            n_keep_per_sample, std_self_raw, std_nbr_raw)
 
 
 # ---------------------------------------------------------------------------
@@ -297,19 +423,24 @@ def _build_tile_csr(X_s_cpu, W_s_cpu, core, W1_s_cpu=None):
     col_map = np.empty(n_s, dtype=np.int32)
     col_map[read] = np.arange(len(read), dtype=np.int32)
 
+    # Keep int64 indptr if this core block alone overflows int32, so the
+    # caller can observe W0_tile.nnz >= int32_max and subdivide instead of
+    # silently wrapping the pointer.
+    _ptr0_dt = np.int64 if W0_core.nnz >= np.iinfo(np.int32).max else np.int32
     W0_tile_cpu = sparse.csr_matrix(
         (W0_core.data.astype(np.float32, copy=False),
          col_map[W0_core.indices],
-         W0_core.indptr.astype(np.int32, copy=False)),
+         W0_core.indptr.astype(_ptr0_dt, copy=False)),
         shape=(n_core, len(read)),
         copy=False,
     )
 
     if W1_s_cpu is not None:
+        _ptr1_dt = np.int64 if W1_core.nnz >= np.iinfo(np.int32).max else np.int32
         W1_tile_cpu = sparse.csr_matrix(
             (W1_core.data.astype(np.complex64, copy=False),
              col_map[W1_core.indices],
-             W1_core.indptr.astype(np.int32, copy=False)),
+             W1_core.indptr.astype(_ptr1_dt, copy=False)),
             shape=(n_core, len(read)),
             copy=False,
         )
@@ -321,28 +452,45 @@ def _build_tile_csr(X_s_cpu, W_s_cpu, core, W1_s_cpu=None):
 
 
 def _iter_safe_spatial_tiles(X_s_cpu, W_s_cpu, coords_s, max_tile_nnz, n_tiles=None,
-                              W1_s_cpu=None):
+                              W1_s_cpu=None, core_indices=None):
     """Yield (core, X_tile_cpu, W0_tile_cpu, W1_tile_cpu_or_None) guaranteed nnz < int32_max.
 
     If a tile's core+halo exceeds max_tile_nnz (e.g. highly skewed cell density),
     subdivide that tile recursively along its widest spatial axis (or cell index if
     coords_s is None).
+
+    core_indices : 1D sorted local indices in [0, n_s), or None
+        Subset mode. Only these cells are partitioned into tile cores, while
+        _build_tile_csr still pulls each tile's exact halo from the FULL
+        X_s_cpu / W_s_cpu / W1_s_cpu. Filtered-out cells therefore keep
+        contributing to H0 without ever being treated as cells to embed,
+        and unrelated ones never reach the GPU.
     """
     int32_safe = min(int(max_tile_nnz), np.iinfo(np.int32).max - 1)
+    base_core  = (np.arange(X_s_cpu.shape[0], dtype=np.int64)
+                  if core_indices is None
+                  else np.asarray(core_indices, dtype=np.int64))
+    n_base     = len(base_core)
     init_tiles = (int(n_tiles) if n_tiles is not None
                   else max(1, int(np.ceil(X_s_cpu.nnz / float(int32_safe)))))
+    init_tiles = max(1, min(init_tiles, n_base))
 
-    if coords_s is not None:
-        stack = _spatial_bisect_indices(coords_s, init_tiles)
+    if coords_s is not None and init_tiles > 1:
+        # bisect only over the core cells; halos are added per tile below
+        stack = [np.sort(base_core[t])
+                 for t in _spatial_bisect_indices(coords_s[base_core], init_tiles)]
     else:
-        stack = [arr for arr in np.array_split(np.arange(X_s_cpu.shape[0], dtype=np.int64), init_tiles)
-                 if len(arr) > 0]
+        stack = [arr for arr in np.array_split(base_core, init_tiles) if len(arr) > 0]
 
     while stack:
         core = stack.pop(0)
         X_tile, W0_tile, W1_tile = _build_tile_csr(X_s_cpu, W_s_cpu, core, W1_s_cpu)
-        if (X_tile.nnz >= np.iinfo(np.int32).max or
-                (n_tiles is None and X_tile.nnz > int32_safe and len(core) >= 2)):
+        _w1_too_big = (W1_tile is not None
+                       and W1_tile.nnz >= np.iinfo(np.int32).max)
+        if (X_tile.nnz >= np.iinfo(np.int32).max
+                or W0_tile.nnz >= np.iinfo(np.int32).max
+                or _w1_too_big
+                or (n_tiles is None and X_tile.nnz > int32_safe and len(core) >= 2)):
             if len(core) < 2:
                 raise ValueError(f"Single cell + halo exceeds int32 nnz limit ({X_tile.nnz})")
             del X_tile, W0_tile, W1_tile
@@ -593,7 +741,7 @@ def _build_banksy_dask_asym_persample_zarr_v2(input_zarr, n_genes, W, lambda_val
 
 
 def _per_batch_stats_from_zarr(input_zarr, n_genes, W, sample_slices, chunk_size,
-                                 gene_indices=None):
+                                 gene_indices=None, keep_locals=None):
     """Compute per-sample mean/std by loading one sample at a time from zarr.
     Peak memory = one sample's X (~3 GB for the largest sample) rather than all of X.
     """
@@ -603,18 +751,28 @@ def _per_batch_stats_from_zarr(input_zarr, n_genes, W, sample_slices, chunk_size
     std_self = np.ones( (n_samples, n_selected), dtype=np.float64)
     mu_nbr   = np.zeros((n_samples, n_selected), dtype=np.float64)
     std_nbr  = np.ones( (n_samples, n_selected), dtype=np.float64)
+    n_keep_per_sample = np.empty(n_samples, dtype=np.int64)
     for s, (start, end) in enumerate(sample_slices):
-        print(f"  [sample {s+1}/{n_samples}] cells {start}:{end}", flush=True)
-        X_s = _load_csr_from_zarr(input_zarr, start, end, n_genes, gene_indices)
-        mu_self[s], std_self[s] = _sparse_mean_std(X_s)
-        W_s = W[start:end, start:end]
-        mu_nbr[s], std_nbr[s]  = _nbr_mean_std(W_s, X_s,
+        keep_s = None if keep_locals is None else keep_locals[s]
+        n_keep_per_sample[s] = (end - start) if keep_s is None else len(keep_s)
+        print(f"  [sample {s+1}/{n_samples}] cells {start}:{end}"
+              + ("" if keep_s is None
+                 else f"  (keep={n_keep_per_sample[s]}/{end-start})"), flush=True)
+        X_s      = _load_csr_from_zarr(input_zarr, start, end, n_genes, gene_indices)
+        X_self_s = X_s if keep_s is None else X_s[keep_s]
+        mu_self[s], std_self[s] = _sparse_mean_std(X_self_s)
+        W_s      = W[start:end, start:end]
+        W_keep_s = W_s if keep_s is None else W_s[keep_s]   # ROWS ONLY
+        mu_nbr[s], std_nbr[s]  = _nbr_mean_std(W_keep_s, X_s,
                                                 chunk_size=chunk_size,
                                                 verbose=False)
-        del X_s
+        del X_s, X_self_s
+    std_self_raw = std_self.copy()
+    std_nbr_raw  = std_nbr.copy()
     std_self[std_self == 0] = 1.0
     std_nbr[ std_nbr  == 0] = 1.0
-    return mu_self, std_self, mu_nbr, std_nbr
+    return (mu_self, std_self, mu_nbr, std_nbr,
+            n_keep_per_sample, std_self_raw, std_nbr_raw)
 
 
 def _global_stats_from_zarr(input_zarr, n_genes, W, sample_slices, chunk_size,
@@ -757,14 +915,36 @@ def _pca_linop_cpu_asym(X_csr_self, X_csr_nbr, W, lambda_val,
                          zscore, sample_slices,
                          mu_self, std_self, mu_nbr, std_nbr,
                          fp_dtype=np.float64,
-                         linop_svd_solver='propack'):
+                         linop_svd_solver='propack',
+                         subset_idx=None, total_var=None):
+    """subset_idx: FULL-object row indices to embed. W and X stay full; only
+    W's ROWS are sliced, so H0 = W[keep] @ X_full keeps filtered-out
+    neighbours in every neighbourhood. total_var, when given, replaces the
+    nominal n_self*(1-lambda)+n_nbr*lambda so evr matches the gram solvers.
+    """
     from scipy.sparse.linalg import LinearOperator, svds, eigsh
     n_cells   = X_csr_self.shape[0]
     n_self    = X_csr_self.shape[1]
     n_nbr     = X_csr_nbr.shape[1]
     scale_own = float(np.sqrt(1.0 - lambda_val))
     scale_nbr = float(np.sqrt(lambda_val))
-    Wt        = sparse.csr_matrix(W.T).astype(fp_dtype, copy=False)
+
+    keep_locals = sub_slices = None
+    if subset_idx is None:
+        n_cells_out = n_cells
+    else:
+        n_cells_out = int(len(subset_idx))
+        if zscore == 'per_batch':
+            # sample_slices here is already the ACTIVE list from the caller.
+            _, keep_locals, sub_slices, _ = _partition_subset_by_sample(
+                sample_slices, subset_idx)
+
+    # Wt is only used by the 'global' branch; in subset mode it is built
+    # from W's kept rows, so Wt_op is (n_full x n_cells_out).
+    if subset_idx is None or zscore != 'global':
+        Wt = sparse.csr_matrix(W.T).astype(fp_dtype, copy=False)
+    else:
+        Wt = None
 
     if zscore == 'global':
         sx         = (X_std    + 1e-10).astype(fp_dtype)
@@ -774,11 +954,18 @@ def _pca_linop_cpu_asym(X_csr_self, X_csr_nbr, W, lambda_val,
         X_mean_f   = X_mean.astype(fp_dtype)
         nbr_mean_f = nbr_mean.astype(fp_dtype)
 
+        if subset_idx is None:
+            X_self_op, W_op, Wt_op = X_csr_self, W, Wt
+        else:
+            X_self_op = X_csr_self[subset_idx]                 # out x n_self
+            W_op      = W[subset_idx].astype(fp_dtype, copy=False)  # out x n_full
+            Wt_op     = sparse.csr_matrix(W_op.T)              # n_full x out
+
         def matvec(v):
             v    = np.asarray(v, dtype=fp_dtype).ravel()
             vsum = v.sum()
-            top    = (X_csr_self.T @ v    - X_mean_f   * vsum) / sx * scale_own
-            Wt_v   = Wt @ v
+            top    = (X_self_op.T @ v     - X_mean_f   * vsum) / sx * scale_own
+            Wt_v   = Wt_op @ v
             bottom = (X_csr_nbr.T  @ Wt_v - nbr_mean_f * vsum) / sn * scale_nbr
             return np.concatenate([top, bottom])
 
@@ -786,19 +973,34 @@ def _pca_linop_cpu_asym(X_csr_self, X_csr_nbr, W, lambda_val,
             u  = np.asarray(u, dtype=fp_dtype).ravel()
             u1 = u[:n_self] * scale_own
             u2 = u[n_self:] * scale_nbr
-            top    = X_csr_self @ (u1 / sx) - fp_dtype(mu_over_sx @ u1)
+            top    = X_self_op @ (u1 / sx) - fp_dtype(mu_over_sx @ u1)
             u2s    = u2 / sn
-            bottom = W @ (X_csr_nbr @ u2s) - fp_dtype(mu_over_sn @ u2)
+            bottom = W_op @ (X_csr_nbr @ u2s) - fp_dtype(mu_over_sn @ u2)
             return top + bottom
 
     else:  # per_batch
         # Use view-based row slices so X's bulk data/indices are NOT copied.
         # scipy's csr[i:j] always copies in 1.17+; _csr_row_view shares the arrays.
         # Total: ~3 MB × n_samples instead of n_GB × n_samples.
-        X_self_blocks = [_csr_row_view(X_csr_self, s, e)            for s, e in sample_slices]
-        X_nbr_blocks  = (X_self_blocks if (X_csr_nbr is X_csr_self)
+        # X_nbr_blocks stay FULL (n_s_full rows) in subset mode; only the
+        # self block and W's rows are narrowed to the kept cells.
+        _full_self    = [_csr_row_view(X_csr_self, s, e)            for s, e in sample_slices]
+        X_nbr_blocks  = (_full_self if (X_csr_nbr is X_csr_self)
                          else [_csr_row_view(X_csr_nbr, s, e)       for s, e in sample_slices])
-        W_blocks      = [W[s:e, s:e].astype(fp_dtype, copy=False)   for s, e in sample_slices]
+        if keep_locals is None:
+            X_self_blocks = _full_self
+            W_blocks      = [W[s:e, s:e].astype(fp_dtype, copy=False) for s, e in sample_slices]
+        else:
+            X_self_blocks = [b if keep_locals[i] is None else b[keep_locals[i]]
+                             for i, b in enumerate(_full_self)]
+            W_blocks      = [(W[s:e, s:e].astype(fp_dtype, copy=False)
+                              if keep_locals[i] is None
+                              else W[s:e, s:e].astype(fp_dtype, copy=False)[keep_locals[i]])
+                             for i, (s, e) in enumerate(sample_slices)]
+        # (n_s_full x n_keep) -- transpose of the row-sliced block
+        Wt_blocks     = [sparse.csr_matrix(b.T) for b in W_blocks]
+        out_slices    = (sub_slices if sub_slices is not None
+                         else list(sample_slices))
         # Pre-cast per-sample stats to fp_dtype so matvec output stays in fp_dtype
         sx_blocks = [(std_self[s] + 1e-10).astype(fp_dtype) for s in range(len(sample_slices))]
         sn_blocks = [(std_nbr[s]  + 1e-10).astype(fp_dtype) for s in range(len(sample_slices))]
@@ -807,15 +1009,14 @@ def _pca_linop_cpu_asym(X_csr_self, X_csr_nbr, W, lambda_val,
 
         def matvec(v):
             v        = np.asarray(v, dtype=fp_dtype).ravel()
-            Wt_v     = Wt @ v
             res_self = np.zeros(n_self, dtype=fp_dtype)
             res_nbr  = np.zeros(n_nbr,  dtype=fp_dtype)
-            for s, (start, end) in enumerate(sample_slices):
-                v_s    = v[start:end]
+            for s, (a, b) in enumerate(out_slices):
+                v_s    = v[a:b]
                 vsum_s = v_s.sum()
                 res_self += (X_self_blocks[s].T @ v_s
                              - mu_self_f[s] * vsum_s) / sx_blocks[s]
-                res_nbr  += (X_nbr_blocks[s].T @ Wt_v[start:end]
+                res_nbr  += (X_nbr_blocks[s].T @ (Wt_blocks[s] @ v_s)
                              - mu_nbr_f[s]  * vsum_s) / sn_blocks[s]
             return np.concatenate([res_self * scale_own, res_nbr * scale_nbr])
 
@@ -823,14 +1024,14 @@ def _pca_linop_cpu_asym(X_csr_self, X_csr_nbr, W, lambda_val,
             u   = np.asarray(u, dtype=fp_dtype).ravel()
             u1  = u[:n_self] * scale_own
             u2  = u[n_self:] * scale_nbr
-            res = np.zeros(n_cells, dtype=fp_dtype)
-            for s, (start, end) in enumerate(sample_slices):
+            res = np.zeros(n_cells_out, dtype=fp_dtype)
+            for s, (a, b) in enumerate(out_slices):
                 u1s  = u1 / sx_blocks[s]
                 u2s  = u2 / sn_blocks[s]
-                res[start:end] += (X_self_blocks[s] @ u1s
-                                   - np.dot(mu_self_f[s], u1s))
-                res[start:end] += (W_blocks[s] @ (X_nbr_blocks[s] @ u2s)
-                                   - np.dot(mu_nbr_f[s], u2s))
+                res[a:b] += (X_self_blocks[s] @ u1s
+                             - np.dot(mu_self_f[s], u1s))
+                res[a:b] += (W_blocks[s] @ (X_nbr_blocks[s] @ u2s)
+                             - np.dot(mu_nbr_f[s], u2s))
             return res
 
     if linop_svd_solver == 'bbt_arpack':
@@ -860,9 +1061,10 @@ def _pca_linop_cpu_asym(X_csr_self, X_csr_nbr, W, lambda_val,
         print(f"  Recovery: embeddings = B.T @ U ({n_comps} rmatvec calls) ...", flush=True)
         embeddings = np.column_stack([rmatvec(U_feat[:, i]) for i in range(n_comps)])
 
-        ev        = eigenvalues / n_cells
-        total_var = n_self * (1.0 - lambda_val) + n_nbr * lambda_val
-        evr       = ev / total_var
+        ev   = eigenvalues / n_cells_out
+        _tv  = (total_var if total_var is not None
+                else n_self * (1.0 - lambda_val) + n_nbr * lambda_val)
+        evr  = ev / _tv
         return embeddings, ev, evr
 
     n_feat = n_self + n_nbr
@@ -876,12 +1078,12 @@ def _pca_linop_cpu_asym(X_csr_self, X_csr_nbr, W, lambda_val,
 
     def rmatmat_op(X):
         X   = np.asarray(X, dtype=fp_dtype)
-        out = np.empty((n_cells, X.shape[1]), dtype=fp_dtype)
+        out = np.empty((n_cells_out, X.shape[1]), dtype=fp_dtype)
         for i in range(X.shape[1]):
             out[:, i] = rmatvec(X[:, i])
         return out
 
-    M_op = LinearOperator(shape=(n_feat, n_cells),
+    M_op = LinearOperator(shape=(n_feat, n_cells_out),
                           matvec=matvec, rmatvec=rmatvec,
                           matmat=matmat_op, rmatmat=rmatmat_op,
                           dtype=fp_dtype)
@@ -894,9 +1096,10 @@ def _pca_linop_cpu_asym(X_csr_self, X_csr_nbr, W, lambda_val,
     idx = np.argsort(S)[::-1]
     S, Vt = S[idx], Vt[idx, :]
     embeddings = Vt.T * S
-    ev        = S ** 2 / n_cells
-    total_var = n_self * (1.0 - lambda_val) + n_nbr * lambda_val
-    evr       = ev / total_var
+    ev   = S ** 2 / n_cells_out
+    _tv  = (total_var if total_var is not None
+            else n_self * (1.0 - lambda_val) + n_nbr * lambda_val)
+    evr  = ev / _tv
     return embeddings, ev, evr
 
 
@@ -1062,7 +1265,8 @@ def _build_banksy_cov_sparse_zarr(input_zarr, n_genes, W,
 
 
 def _build_banksy_cov(X_csr_self, X_csr_nbr, W, sample_slices,
-                            lambda_val, chunk_size, fp_dtype):
+                            lambda_val, chunk_size, fp_dtype,
+                            keep_locals=None):
     """In-memory CPU single-pass covariance; only valid for zscore='per_batch'.
 
     H pre-centered before GEMM (1 SpMV for mu_n) → no n*outer(mu,mu) subtraction
@@ -1070,6 +1274,15 @@ def _build_banksy_cov(X_csr_self, X_csr_nbr, W, sample_slices,
     C in float32 (Fortran-order for eigh); C_ss computed in fp64 scratch to avoid
     cancellation in X.T@X - n*outer(mu,mu); C_hh/C_sh safe in fp32 (pre-centered).
     Returns (C, mu_self_all, sx_self_all, mu_nbr_all, sn_nbr_all) for recovery reuse.
+
+    keep_locals : list of ndarray[int64] or None
+        Parallel to sample_slices. Element s holds the LOCAL row indices of
+        the cells to keep in sample s. W's rows are sliced to those cells
+        while ALL of its columns are kept, so H0 = W_s[keep_s] @ Xn_s still
+        includes the expression of filtered-out physical neighbours and
+        every row of W still sums to 1. Cutting the columns instead would
+        drop those neighbours and leave boundary cells with row sums < 1.
+        Every statistic divides by len(keep_s), not by the full sample size.
     """
     n_self       = X_csr_self.shape[1]
     n_nbr        = X_csr_nbr.shape[1]
@@ -1093,17 +1306,25 @@ def _build_banksy_cov(X_csr_self, X_csr_nbr, W, sample_slices,
 
     for s, (start, end) in enumerate(sample_slices):
         n_s      = end - start
+        keep_s   = None if keep_locals is None else keep_locals[s]
+        n_keep   = n_s if keep_s is None else len(keep_s)
         X_s      = _csr_row_view(X_csr_self, start, end).astype(fp_dtype, copy=False)
         Xn_s     = (X_s if _nbr_is_self
                     else _csr_row_view(X_csr_nbr, start, end).astype(fp_dtype, copy=False))
         W_s      = W[start:end, start:end].astype(fp_dtype, copy=False)
-        print(f"  [gram {s+1}/{n_samp}] cells {start}:{end}", flush=True)
+        # ROWS ONLY: Xn_s stays at the full sample so filtered-out
+        # neighbours keep contributing to H0. W_keep is (n_keep, n_s).
+        X_self_s = X_s if keep_s is None else X_s[keep_s]
+        W_keep   = W_s if keep_s is None else W_s[keep_s]
+        print(f"  [gram {s+1}/{n_samp}] cells {start}:{end}"
+              + ("" if keep_s is None else f"  (keep={n_keep}/{n_s})"),
+              flush=True)
 
         # Self block: mu in fp64, gram cast to fp64 before subtraction (precision)
-        mu_x_s  = np.asarray(X_s.sum(axis=0)).ravel().astype(np.float64) / n_s
-        C_ss_s  = (X_s.T @ X_s).toarray().astype(np.float64)
-        C_ss_s -= n_s * np.outer(mu_x_s, mu_x_s)
-        std_x_s = np.sqrt(np.maximum(np.diag(C_ss_s) / n_s, 0.0))
+        mu_x_s  = np.asarray(X_self_s.sum(axis=0)).ravel().astype(np.float64) / n_keep
+        C_ss_s  = (X_self_s.T @ X_self_s).toarray().astype(np.float64)
+        C_ss_s -= n_keep * np.outer(mu_x_s, mu_x_s)
+        std_x_s = np.sqrt(np.maximum(np.diag(C_ss_s) / n_keep, 0.0))
         std_x_s[std_x_s == 0] = 1.0
         sx_s    = std_x_s + 1e-10
         # C_ss: fp64 scratch for precision (X.T@X - n*outer(mu,mu) is cancellation-prone)
@@ -1112,23 +1333,25 @@ def _build_banksy_cov(X_csr_self, X_csr_nbr, W, sample_slices,
         del C_ss_s, C_ss_s_f64
 
         # Neighbour mean via 1 SpMV — no chunk loop required for mu_n
-        w_col_sum = np.asarray(W_s.sum(axis=0)).ravel().astype(np.float64)
-        mu_n_s    = np.asarray(Xn_s.T.dot(w_col_sum)).ravel() / n_s
+        # w_col_sum has length n_s because W_keep keeps every column; the
+        # identity mu_n = (W_keep^T 1)^T Xn_s / n_keep stays exact.
+        w_col_sum = np.asarray(W_keep.sum(axis=0)).ravel().astype(np.float64)
+        mu_n_s    = np.asarray(Xn_s.T.dot(w_col_sum)).ravel() / n_keep
         mu_n_fp   = mu_n_s.astype(fp_dtype)
 
         # Chunk loop: pre-center H → no sum_h / sum_sq_h accumulation
         C_hh_s = np.zeros((n_nbr, n_nbr), dtype=fp_dtype)
         C_sh_s = np.zeros((n_self, n_nbr), dtype=fp_dtype)
-        for i in range(0, n_s, chunk_size):
-            j       = min(i + chunk_size, n_s)
-            h_chunk = (W_s[i:j, :] @ Xn_s).toarray().astype(fp_dtype)
+        for i in range(0, n_keep, chunk_size):
+            j       = min(i + chunk_size, n_keep)
+            h_chunk = (W_keep[i:j, :] @ Xn_s).toarray().astype(fp_dtype)
             h_chunk -= mu_n_fp               # pre-center; outer product has no cancellation
-            x_chunk  = X_s[i:j].toarray().astype(fp_dtype)
+            x_chunk  = X_self_s[i:j].toarray().astype(fp_dtype)
             C_hh_s  += h_chunk.T @ h_chunk
             C_sh_s  += x_chunk.T @ h_chunk
 
         # std_n from diagonal of centered C_hh (exact, no subtraction cancellation)
-        std_n_s = np.sqrt(np.maximum(np.diag(C_hh_s).astype(np.float64) / n_s, 0.0))
+        std_n_s = np.sqrt(np.maximum(np.diag(C_hh_s).astype(np.float64) / n_keep, 0.0))
         std_n_s[std_n_s == 0] = 1.0
         sn_s    = std_n_s + 1e-10
 
@@ -1154,7 +1377,7 @@ def _build_banksy_cov(X_csr_self, X_csr_nbr, W, sample_slices,
 
 def _build_banksy_cov_zarr(input_zarr, n_genes, W, sample_slices,
                                    lambda_val, chunk_size, fp_dtype,
-                                   gene_indices=None):
+                                   gene_indices=None, keep_locals=None):
     """Zarr CPU single-pass covariance; only valid for zscore='per_batch'.
 
     H pre-centered before GEMM (1 SpMV for mu_n) → no n*outer(mu,mu) subtraction
@@ -1162,6 +1385,13 @@ def _build_banksy_cov_zarr(input_zarr, n_genes, W, sample_slices,
     C in float32 (Fortran-order for eigh); C_ss computed in fp64 scratch to avoid
     cancellation in X.T@X - n*outer(mu,mu); C_hh/C_sh safe in fp32 (pre-centered).
     Returns (C, mu_self_all, sx_self_all, mu_nbr_all, sn_nbr_all) for recovery reuse.
+
+    keep_locals : list of ndarray[int64] or None
+        Parallel to sample_slices. Element s holds the LOCAL row indices of
+        the cells to keep in sample s. W's rows are sliced to those cells
+        while ALL of its columns are kept, so H0 = W_s[keep_s] @ X_s still
+        includes the expression of filtered-out physical neighbours and
+        every row of W still sums to 1. Statistics divide by len(keep_s).
     """
     n_samp    = len(sample_slices)
     n_self    = len(gene_indices) if gene_indices is not None else n_genes
@@ -1183,17 +1413,24 @@ def _build_banksy_cov_zarr(input_zarr, n_genes, W, sample_slices,
     sn_nbr_all  = np.empty((n_samp, n_nbr),  dtype=np.float64)
 
     for s, (start, end) in enumerate(sample_slices):
-        n_s = end - start
+        n_s    = end - start
+        keep_s = None if keep_locals is None else keep_locals[s]
+        n_keep = n_s if keep_s is None else len(keep_s)
         X_s = _load_csr_from_zarr(input_zarr, start, end, n_genes,
                                    gene_indices).astype(fp_dtype, copy=False)
         W_s = W[start:end, start:end].astype(fp_dtype, copy=False)
-        print(f"  [gram_zarr {s+1}/{n_samp}] cells {start}:{end}", flush=True)
+        # ROWS ONLY: X_s stays full so filtered-out neighbours still feed H0.
+        X_self_s = X_s if keep_s is None else X_s[keep_s]
+        W_keep   = W_s if keep_s is None else W_s[keep_s]
+        print(f"  [gram_zarr {s+1}/{n_samp}] cells {start}:{end}"
+              + ("" if keep_s is None else f"  (keep={n_keep}/{n_s})"),
+              flush=True)
 
         # Self block: mu in fp64, gram cast to fp64 before subtraction (precision)
-        mu_x_s  = np.asarray(X_s.sum(axis=0)).ravel().astype(np.float64) / n_s
-        C_ss_s  = (X_s.T @ X_s).toarray().astype(np.float64)
-        C_ss_s -= n_s * np.outer(mu_x_s, mu_x_s)
-        std_x_s = np.sqrt(np.maximum(np.diag(C_ss_s) / n_s, 0.0))
+        mu_x_s  = np.asarray(X_self_s.sum(axis=0)).ravel().astype(np.float64) / n_keep
+        C_ss_s  = (X_self_s.T @ X_self_s).toarray().astype(np.float64)
+        C_ss_s -= n_keep * np.outer(mu_x_s, mu_x_s)
+        std_x_s = np.sqrt(np.maximum(np.diag(C_ss_s) / n_keep, 0.0))
         std_x_s[std_x_s == 0] = 1.0
         sx_s    = std_x_s + 1e-10
         # C_ss: fp64 scratch for precision (X.T@X - n*outer(mu,mu) is cancellation-prone)
@@ -1202,23 +1439,23 @@ def _build_banksy_cov_zarr(input_zarr, n_genes, W, sample_slices,
         del C_ss_s, C_ss_s_f64
 
         # Neighbour mean via 1 SpMV — no chunk loop required for mu_n
-        w_col_sum = np.asarray(W_s.sum(axis=0)).ravel().astype(np.float64)
-        mu_n_s    = np.asarray(X_s.T.dot(w_col_sum)).ravel() / n_s
+        w_col_sum = np.asarray(W_keep.sum(axis=0)).ravel().astype(np.float64)
+        mu_n_s    = np.asarray(X_s.T.dot(w_col_sum)).ravel() / n_keep
         mu_n_fp   = mu_n_s.astype(fp_dtype)
 
         # Chunk loop: pre-center H → no sum_h / sum_sq_h accumulation
         C_hh_s = np.zeros((n_nbr, n_nbr), dtype=fp_dtype)
         C_sh_s = np.zeros((n_self, n_nbr), dtype=fp_dtype)
-        for i in range(0, n_s, chunk_size):
-            j       = min(i + chunk_size, n_s)
-            h_chunk = (W_s[i:j, :] @ X_s).toarray().astype(fp_dtype)
+        for i in range(0, n_keep, chunk_size):
+            j       = min(i + chunk_size, n_keep)
+            h_chunk = (W_keep[i:j, :] @ X_s).toarray().astype(fp_dtype)
             h_chunk -= mu_n_fp               # pre-center; outer product has no cancellation
-            x_chunk  = X_s[i:j].toarray().astype(fp_dtype)
+            x_chunk  = X_self_s[i:j].toarray().astype(fp_dtype)
             C_hh_s  += h_chunk.T @ h_chunk
             C_sh_s  += x_chunk.T @ h_chunk
 
         # std_n from diagonal of centered C_hh (exact, no subtraction cancellation)
-        std_n_s = np.sqrt(np.maximum(np.diag(C_hh_s).astype(np.float64) / n_s, 0.0))
+        std_n_s = np.sqrt(np.maximum(np.diag(C_hh_s).astype(np.float64) / n_keep, 0.0))
         std_n_s[std_n_s == 0] = 1.0
         sn_s    = std_n_s + 1e-10
 
@@ -1227,7 +1464,7 @@ def _build_banksy_cov_zarr(input_zarr, n_genes, W, sample_slices,
         sx_fp = sx_s.astype(np.float32)
         C_hh += (C_hh_s / sn_fp[:, None]) / sn_fp[None, :]
         C_sh += (C_sh_s / sx_fp[:, None]) / sn_fp[None, :]
-        del C_hh_s, C_sh_s, X_s, W_s
+        del C_hh_s, C_sh_s, X_s, W_s, X_self_s, W_keep
 
         mu_self_all[s] = mu_x_s
         sx_self_all[s] = sx_s
@@ -1392,12 +1629,18 @@ def _pca_gram_cpu_legacy_asym(X_csr_self, X_csr_nbr, W, lambda_val,
 
 def _build_banksy_cov_cpu_agf(X_or_zarr, n_genes, W, W_agf, sample_slices,
                                      lambda_val, chunk_size, fp_dtype,
-                                     gene_indices=None, zarr_mode=False):
+                                     gene_indices=None, zarr_mode=False,
+                                     keep_locals=None):
     """CPU 1-pass covariance for M=1 AGF (3-block: X, H0, |H1|).
 
     Uses first-chunk shift trick for |H1| so the full pass is strictly 1-pass.
     Returns 7-tuple: (C, mu_self_all, sx_self_all, mu_nbr_all, sn_nbr_all,
                       mu_agf_all, sa_agf_all).
+
+    keep_locals : list of ndarray[int64] or None
+        Parallel to sample_slices. W0 and W1 have their ROWS sliced to the
+        kept cells while ALL columns are kept, so H0 and |H1| still include
+        filtered-out physical neighbours. Statistics divide by len(keep_s).
     """
     n_samp = len(sample_slices)
     if zarr_mode:
@@ -1424,7 +1667,9 @@ def _build_banksy_cov_cpu_agf(X_or_zarr, n_genes, W, W_agf, sample_slices,
     sa_agf_all  = np.empty((n_samp, n_agf),  dtype=np.float64)
 
     for s, (start, end) in enumerate(sample_slices):
-        n_s = end - start
+        n_s    = end - start
+        keep_s = None if keep_locals is None else keep_locals[s]
+        n_keep = n_s if keep_s is None else len(keep_s)
         if zarr_mode:
             X_s = _load_csr_from_zarr(X_or_zarr, start, end, n_genes,
                                       gene_indices).astype(fp_dtype, copy=False)
@@ -1433,22 +1678,28 @@ def _build_banksy_cov_cpu_agf(X_or_zarr, n_genes, W, W_agf, sample_slices,
 
         W0_s     = W[start:end, start:end].astype(fp_dtype, copy=False)
         W1_s_cpu = _csr_diag_block(W_agf, start, end)
+        # ROWS ONLY on both graphs; X_s stays full on the right of the SpMM
+        X_self_s = X_s if keep_s is None else X_s[keep_s]
+        W0_keep  = W0_s if keep_s is None else W0_s[keep_s]
+        if keep_s is not None:
+            W1_s_cpu = W1_s_cpu[keep_s]
         W1_re, W1_im = _split_w1_cpu(W1_s_cpu)
-        print(f"  [gram_cpu AGF {s+1}/{n_samp}] cells {start}:{end}", flush=True)
+        print(f"  [gram_cpu AGF {s+1}/{n_samp}] cells {start}:{end}"
+              + ("" if keep_s is None else f"  (keep={n_keep}/{n_s})"), flush=True)
 
         # Self block: mu/std in fp64
-        mu_x_s  = np.asarray(X_s.sum(axis=0)).ravel().astype(np.float64) / n_s
-        C_ss_s  = (X_s.T @ X_s).toarray().astype(np.float64)
-        C_ss_s -= n_s * np.outer(mu_x_s, mu_x_s)
-        std_x_s = np.sqrt(np.maximum(np.diag(C_ss_s) / n_s, 0.0))
+        mu_x_s  = np.asarray(X_self_s.sum(axis=0)).ravel().astype(np.float64) / n_keep
+        C_ss_s  = (X_self_s.T @ X_self_s).toarray().astype(np.float64)
+        C_ss_s -= n_keep * np.outer(mu_x_s, mu_x_s)
+        std_x_s = np.sqrt(np.maximum(np.diag(C_ss_s) / n_keep, 0.0))
         std_x_s[std_x_s == 0] = 1.0
         sx_s    = std_x_s + 1e-10
         C[:n_self, :n_self] += ((C_ss_s / sx_s[:, None]) / sx_s[None, :]).astype(np.float32)
         del C_ss_s
 
         # H0 mean via 1 SpMV
-        w_col_sum = np.asarray(W0_s.sum(axis=0)).ravel().astype(np.float64)
-        mu_n_s    = np.asarray(X_s.T.dot(w_col_sum)).ravel() / n_s
+        w_col_sum = np.asarray(W0_keep.sum(axis=0)).ravel().astype(np.float64)
+        mu_n_s    = np.asarray(X_s.T.dot(w_col_sum)).ravel() / n_keep
         mu_n_fp   = mu_n_s.astype(fp_dtype)
 
         # Accumulators in float64 for numerical accuracy (n_genes×n_genes, tiny);
@@ -1461,11 +1712,11 @@ def _build_banksy_cov_cpu_agf(X_or_zarr, n_genes, W, W_agf, sample_slices,
         a0     = None
         sum_da = np.zeros(n_agf, dtype=np.float64)
 
-        for i in range(0, n_s, chunk_size):
-            j        = min(i + chunk_size, n_s)
-            h0_chunk = (W0_s[i:j, :] @ X_s).toarray().astype(fp_dtype)
+        for i in range(0, n_keep, chunk_size):
+            j        = min(i + chunk_size, n_keep)
+            h0_chunk = (W0_keep[i:j, :] @ X_s).toarray().astype(fp_dtype)
             h0_chunk -= mu_n_fp
-            x_chunk  = X_s[i:j].toarray().astype(fp_dtype)
+            x_chunk  = X_self_s[i:j].toarray().astype(fp_dtype)
             h1_re    = (W1_re[i:j, :] @ X_s).toarray().astype(fp_dtype)
             h1_im    = (W1_im[i:j, :] @ X_s).toarray().astype(fp_dtype)
             a_chunk  = np.hypot(h1_re, h1_im, out=h1_re); del h1_im
@@ -1482,16 +1733,16 @@ def _build_banksy_cov_cpu_agf(X_or_zarr, n_genes, W, W_agf, sample_slices,
 
         if a0 is None:
             a0 = np.zeros(n_agf, dtype=np.float64)
-        delta_a = sum_da / n_s          # float64
+        delta_a = sum_da / n_keep       # float64
         mu_a_s  = a0 + delta_a
-        C_aa_s -= n_s * np.outer(delta_a, delta_a)
-        C_sa_s -= n_s * np.outer(mu_x_s, delta_a)   # mu_x_s already float64
+        C_aa_s -= n_keep * np.outer(delta_a, delta_a)
+        C_sa_s -= n_keep * np.outer(mu_x_s, delta_a)   # mu_x_s already float64
 
-        std_n_s = np.sqrt(np.maximum(np.diag(C_hh_s) / n_s, 0.0))
+        std_n_s = np.sqrt(np.maximum(np.diag(C_hh_s) / n_keep, 0.0))
         std_n_s[std_n_s == 0] = 1.0
         sn_s    = std_n_s + 1e-10
 
-        std_a_s = np.sqrt(np.maximum(np.diag(C_aa_s) / n_s, 0.0))
+        std_a_s = np.sqrt(np.maximum(np.diag(C_aa_s) / n_keep, 0.0))
         std_a_s[std_a_s == 0] = 1.0
         sa_s    = std_a_s + 1e-10
 
@@ -1500,7 +1751,8 @@ def _build_banksy_cov_cpu_agf(X_or_zarr, n_genes, W, W_agf, sample_slices,
         C[n_self+n_nbr:, n_self+n_nbr:]              += ((C_aa_s / sa_s[:, None]) / sa_s[None, :]).astype(np.float32)
         C[:n_self, n_self+n_nbr:]                    += ((C_sa_s / sx_s[:, None]) / sa_s[None, :]).astype(np.float32)
         C[n_self:n_self+n_nbr, n_self+n_nbr:]        += ((C_ha_s / sn_s[:, None]) / sa_s[None, :]).astype(np.float32)
-        del C_hh_s, C_sh_s, C_aa_s, C_sa_s, C_ha_s, X_s, W0_s, W1_s_cpu, W1_re, W1_im
+        del C_hh_s, C_sh_s, C_aa_s, C_sa_s, C_ha_s, X_s, W0_s, W1_s_cpu
+        del W1_re, W1_im, X_self_s, W0_keep
 
         mu_self_all[s] = mu_x_s
         sx_self_all[s] = sx_s
@@ -1527,15 +1779,27 @@ def _pca_gram_cpu_asym(X_csr_self, X_csr_nbr, W, lambda_val,
                                     n_comps, sample_slices,
                                     chunk_size=50_000, fp_dtype=np.float64,
                                     input_zarr=None, n_genes=None, gene_indices=None,
-                                    W_agf=None):
+                                    W_agf=None, subset_idx=None):
     """BANKSY PCA via single-pass sparse covariance + eigh (CPU).
 
     Fuses per-sample stats computation and covariance accumulation into one loop
     per sample, eliminating the separate zarr/memory stats pass.
     Only supports zscore='per_batch'. Recovery step identical to gram_cpu.
     When W_agf is not None, adds the M=1 AGF block (3g features total).
+
+    subset_idx : ndarray[int64] or None
+        Strictly increasing FULL-object row indices to keep. W stays
+        full-shape; per sample its ROWS are sliced and all COLUMNS kept, so
+        filtered-out neighbours still contribute to H0. Covariance,
+        eigenvalues, total_var and EVR use len(subset_idx); embeddings come
+        back as (len(subset_idx), n_comps) aligned to subset_idx.
     """
     from scipy.linalg import eigh
+    # Samples with no kept cells drop out here, so every loop below runs
+    # over active_slices and writes into its own sub_slices window.
+    active_slices, keep_locals, sub_slices, n_cells_out = \
+        _partition_subset_by_sample(sample_slices, subset_idx)
+    sample_slices = active_slices
     _zarr_mode = input_zarr is not None
     if _zarr_mode:
         n_self  = len(gene_indices) if gene_indices is not None else n_genes
@@ -1564,22 +1828,24 @@ def _pca_gram_cpu_asym(X_csr_self, X_csr_nbr, W, lambda_val,
                 n_genes, W, W_agf, sample_slices,
                 lambda_val, chunk_size, fp_dtype,
                 gene_indices=gene_indices, zarr_mode=_zarr_mode,
+                keep_locals=keep_locals,
             )
     elif _zarr_mode:
         C, mu_self_all, sx_self_all, mu_nbr_all, sn_nbr_all = _build_banksy_cov_zarr(
             input_zarr, n_genes, W, sample_slices,
             lambda_val, chunk_size, fp_dtype, gene_indices=gene_indices,
+            keep_locals=keep_locals,
         )
     else:
         C, mu_self_all, sx_self_all, mu_nbr_all, sn_nbr_all = _build_banksy_cov(
             X_csr_self, X_csr_nbr, W, sample_slices,
-            lambda_val, chunk_size, fp_dtype,
+            lambda_val, chunk_size, fp_dtype, keep_locals=keep_locals,
         )
     _mon_cov.stop()
     print(f"  Cov built.  peak_rss={_mon_cov.peak_rss:.2f} GB", flush=True)
 
     # total_var from trace before eigh overwrites C (overwrite_a=True)
-    total_var = float(np.trace(C)) / n_cells
+    total_var = float(np.trace(C)) / n_cells_out
 
     print(f"  eigh (LAPACK) k={n_comps} on ({n_feat}×{n_feat}) ...", flush=True)
     _mon_eig = MemMonitor(interval=0.5).start()
@@ -1602,47 +1868,63 @@ def _pca_gram_cpu_asym(X_csr_self, X_csr_nbr, W, lambda_val,
             U2 = (U_feat[n_self:n_self+n_nbr, :]  * scale_h0).astype(fp_dtype)
             U3 = (U_feat[n_self+n_nbr:, :]         * scale_a).astype(fp_dtype)
 
-        embeddings = np.zeros((n_cells, n_comps), dtype=fp_dtype)
+        embeddings = np.zeros((n_cells_out, n_comps), dtype=fp_dtype)
         print(f"  Recovery (zarr 1-pass, vectorised): {len(sample_slices)} samples ...",
               flush=True)
         for s, (start, end) in enumerate(sample_slices):
-            n_s = end - start
+            n_s    = end - start
+            keep_s = keep_locals[s]
+            n_keep = n_s if keep_s is None else len(keep_s)
+            sub_start, sub_end = sub_slices[s]
             X_s = _load_csr_from_zarr(input_zarr, start, end, n_genes,
                                       gene_indices).astype(fp_dtype, copy=False)
             W0_s     = W[start:end, start:end].astype(fp_dtype, copy=False)
+            # rows only; X_s stays full on the right of the SpMM
+            X_self_s = X_s if keep_s is None else X_s[keep_s]
+            W0_keep  = W0_s if keep_s is None else W0_s[keep_s]
             sx       = sx_self_all[s].astype(fp_dtype)
             sn       = sn_nbr_all[s].astype(fp_dtype)
             mu_x_s   = mu_self_all[s].astype(fp_dtype)
             mu_n_s   = mu_nbr_all[s].astype(fp_dtype)
             U1s      = U1 / sx[:, None]
             U2s      = U2 / sn[:, None]
-            emb_s    = X_s @ U1s - (mu_x_s @ U1s) + W0_s @ (X_s @ U2s) - (mu_n_s @ U2s)
+            emb_s    = (X_self_s @ U1s - (mu_x_s @ U1s)
+                        + W0_keep @ (X_s @ U2s) - (mu_n_s @ U2s))
 
             if W_agf is not None:
                 W1_s_cpu = _csr_diag_block(W_agf, start, end)
+                if keep_s is not None:
+                    W1_s_cpu = W1_s_cpu[keep_s]        # rows only
                 W1_re, W1_im = _split_w1_cpu(W1_s_cpu)
                 mu_a_s = mu_agf_all[s].astype(fp_dtype)
                 sa_s   = sa_agf_all[s].astype(fp_dtype)
                 U3s    = U3 / sa_s[:, None]
                 emb_s -= mu_a_s @ U3s
-                for i in range(0, n_s, chunk_size):
-                    j     = min(i + chunk_size, n_s)
+                for i in range(0, n_keep, chunk_size):
+                    j     = min(i + chunk_size, n_keep)
                     h1_re = (W1_re[i:j, :] @ X_s).toarray().astype(fp_dtype)
                     h1_im = (W1_im[i:j, :] @ X_s).toarray().astype(fp_dtype)
                     a_c   = np.hypot(h1_re, h1_im); del h1_re, h1_im
                     emb_s[i:j, :] += a_c @ U3s; del a_c
                 del W1_s_cpu, W1_re, W1_im
 
-            embeddings[start:end, :] = emb_s
-            del X_s, W0_s, emb_s
+            embeddings[sub_start:sub_end, :] = emb_s
+            del X_s, W0_s, X_self_s, W0_keep, emb_s
     else:
         _nbr_is_self = (X_csr_nbr is X_csr_self)
-        X_self_blocks = [_csr_row_view(X_csr_self, s, e).astype(fp_dtype, copy=False)
-                         for s, e in sample_slices]
-        X_nbr_blocks  = (X_self_blocks if _nbr_is_self
-                         else [_csr_row_view(X_csr_nbr, s, e).astype(fp_dtype, copy=False)
-                               for s, e in sample_slices])
-        W_blocks  = [W[s:e, s:e].astype(fp_dtype, copy=False) for s, e in sample_slices]
+        # X_nbr_blocks stay at FULL sample height (filtered-out neighbours
+        # are on the right of W_keep @ Xn); X_self_blocks and W_blocks are
+        # row-sliced to the kept cells.
+        _full_self = [_csr_row_view(X_csr_self, a, b).astype(fp_dtype, copy=False)
+                      for a, b in sample_slices]
+        X_nbr_blocks = (_full_self if _nbr_is_self
+                        else [_csr_row_view(X_csr_nbr, a, b).astype(fp_dtype, copy=False)
+                              for a, b in sample_slices])
+        X_self_blocks = [(x if keep_locals[i] is None else x[keep_locals[i]])
+                         for i, x in enumerate(_full_self)]
+        W_blocks = [(W[a:b, a:b].astype(fp_dtype, copy=False) if keep_locals[i] is None
+                     else W[a:b, a:b].astype(fp_dtype, copy=False)[keep_locals[i]])
+                    for i, (a, b) in enumerate(sample_slices)]
         sx_blocks = [sx_self_all[s].astype(fp_dtype) for s in range(len(sample_slices))]
         sn_blocks = [sn_nbr_all[s].astype(fp_dtype)  for s in range(len(sample_slices))]
         mu_sf     = [mu_self_all[s].astype(fp_dtype)  for s in range(len(sample_slices))]
@@ -1653,13 +1935,14 @@ def _pca_gram_cpu_asym(X_csr_self, X_csr_nbr, W, lambda_val,
                 u   = np.asarray(u, dtype=fp_dtype).ravel()
                 u1  = u[:n_self] * scale_own
                 u2  = u[n_self:] * scale_nbr
-                res = np.zeros(n_cells, dtype=fp_dtype)
+                res = np.zeros(n_cells_out, dtype=fp_dtype)
                 for s, (start, end) in enumerate(sample_slices):
+                    a, b = sub_slices[s]
                     u1s = u1 / sx_blocks[s]
                     u2s = u2 / sn_blocks[s]
-                    res[start:end] += X_self_blocks[s] @ u1s - np.dot(mu_sf[s], u1s)
-                    res[start:end] += (W_blocks[s] @ (X_nbr_blocks[s] @ u2s)
-                                       - np.dot(mu_nf[s], u2s))
+                    res[a:b] += X_self_blocks[s] @ u1s - np.dot(mu_sf[s], u1s)
+                    res[a:b] += (W_blocks[s] @ (X_nbr_blocks[s] @ u2s)
+                                 - np.dot(mu_nf[s], u2s))
                 return res
 
             print(f"  Recovery: {n_comps} rmatvec calls ...", flush=True)
@@ -1671,29 +1954,35 @@ def _pca_gram_cpu_asym(X_csr_self, X_csr_nbr, W, lambda_val,
             U3 = (U_feat[n_self+n_nbr:, :]         * scale_a).astype(fp_dtype)
             sa_blocks  = [sa_agf_all[s].astype(fp_dtype)  for s in range(len(sample_slices))]
             mu_af      = [mu_agf_all[s].astype(fp_dtype)  for s in range(len(sample_slices))]
-            embeddings = np.zeros((n_cells, n_comps), dtype=fp_dtype)
+            embeddings = np.zeros((n_cells_out, n_comps), dtype=fp_dtype)
             print(f"  Recovery AGF (in-memory): {len(sample_slices)} samples ...", flush=True)
             for s, (start, end) in enumerate(sample_slices):
-                n_s    = end - start
-                X_s    = X_self_blocks[s]
-                W0_s   = W_blocks[s]
+                keep_s = keep_locals[s]
+                n_s    = (end - start) if keep_s is None else len(keep_s)
+                sub_start, sub_end = sub_slices[s]
+                X_s    = X_self_blocks[s]          # kept rows
+                X_n    = X_nbr_blocks[s]           # FULL sample
+                W0_s   = W_blocks[s]               # rows only
                 W1_s   = _csr_diag_block(W_agf, start, end)
+                if keep_s is not None:
+                    W1_s = W1_s[keep_s]            # rows only
                 W1_re, W1_im = _split_w1_cpu(W1_s)
                 U1s    = U1 / sx_blocks[s][:, None]
                 U2s    = U2 / sn_blocks[s][:, None]
                 U3s    = U3 / sa_blocks[s][:, None]
-                emb_s  = X_s @ U1s - (mu_sf[s] @ U1s) + W0_s @ (X_s @ U2s) - (mu_nf[s] @ U2s)
+                emb_s  = (X_s @ U1s - (mu_sf[s] @ U1s)
+                          + W0_s @ (X_n @ U2s) - (mu_nf[s] @ U2s))
                 emb_s -= mu_af[s] @ U3s
                 for i in range(0, n_s, chunk_size):
                     j     = min(i + chunk_size, n_s)
-                    h1_re = (W1_re[i:j, :] @ X_s).toarray().astype(fp_dtype)
-                    h1_im = (W1_im[i:j, :] @ X_s).toarray().astype(fp_dtype)
+                    h1_re = (W1_re[i:j, :] @ X_n).toarray().astype(fp_dtype)
+                    h1_im = (W1_im[i:j, :] @ X_n).toarray().astype(fp_dtype)
                     a_c   = np.hypot(h1_re, h1_im); del h1_re, h1_im
                     emb_s[i:j, :] += a_c @ U3s; del a_c
-                embeddings[start:end, :] = emb_s
+                embeddings[sub_start:sub_end, :] = emb_s
                 del W1_s, W1_re, W1_im, emb_s
 
-    ev  = eigenvalues / n_cells
+    ev  = eigenvalues / n_cells_out
     evr = ev / total_var
     return embeddings, ev, evr
 
@@ -2007,7 +2296,7 @@ def _pca_gram_gpu_legacy_asym(X_csr_self, X_csr_nbr, W, lambda_val,
 def _build_banksy_cov_zarr_gpu_agf(input_zarr, n_genes, W, W_agf, sample_slices,
                                           lambda_val, chunk_size, gene_indices=None,
                                           max_tile_nnz=800_000_000, n_tiles=None,
-                                          spatial_coords=None):
+                                          spatial_coords=None, keep_locals=None):
     """GPU single-pass covariance for M=1 AGF (3-block: X, H0, |H1|).
 
     Uses first-chunk shift trick for |H1| so the full pass is strictly 1-pass.
@@ -2038,30 +2327,65 @@ def _build_banksy_cov_zarr_gpu_agf(input_zarr, n_genes, W, W_agf, sample_slices,
     sa_agf_all  = np.empty((n_samp, n_agf),  dtype=np.float32)
 
     for s, (start, end) in enumerate(sample_slices):
-        n_s      = end - start
+        n_s_full = end - start
+        keep_s   = None if keep_locals is None else keep_locals[s]
+        n_keep   = n_s_full if keep_s is None else len(keep_s)
+        n_s      = n_keep          # alias: every statistic divides by this
         X_s_cpu  = _load_csr_from_zarr(input_zarr, start, end, n_genes, gene_indices)
         W0_s_cpu = _csr_diag_block(W,     start, end)
         W1_s_cpu = _csr_diag_block(W_agf, start, end)
         coords_s = spatial_coords[start:end] if spatial_coords is not None else None
-        print(f"  [gram_gpu AGF {s+1}/{n_samp}] cells {start}:{end}  nnz={X_s_cpu.nnz}", flush=True)
+        print(f"  [gram_gpu AGF {s+1}/{n_samp}] cells {start}:{end}"
+              + ("" if keep_s is None else f"  (keep={n_keep}/{n_s_full})")
+              + f"  nnz={X_s_cpu.nnz}", flush=True)
 
-        needs_tiling = (
-            (n_tiles is not None and n_tiles > 1)
-            or (X_s_cpu.nnz > max_tile_nnz)
-            or (X_s_cpu.nnz >= np.iinfo(np.int32).max)
-        )
+        # Subset mode: pack core + exact halo for BOTH graphs first, then
+        # decide on tiling from the nnz actually uploaded.
+        X_pack = W0_pack = W1_pack = None
+        if keep_s is not None and (n_tiles is None or n_tiles <= 1):
+            X_pack, W0_pack, W1_pack = _build_tile_csr(
+                X_s_cpu, W0_s_cpu, keep_s, W1_s_cpu)
+            needs_tiling = (
+                (X_pack.nnz > max_tile_nnz)
+                or (X_pack.nnz >= np.iinfo(np.int32).max)
+                or (W0_pack.nnz >= np.iinfo(np.int32).max)
+                or (W1_pack is not None and W1_pack.nnz >= np.iinfo(np.int32).max)
+            )
+            if needs_tiling:
+                del X_pack, W0_pack, W1_pack
+                X_pack = W0_pack = W1_pack = None
+        else:
+            needs_tiling = (
+                (n_tiles is not None and n_tiles > 1)
+                or (X_s_cpu.nnz > max_tile_nnz)
+                or (X_s_cpu.nnz >= np.iinfo(np.int32).max)
+            )
 
         if not needs_tiling:
-            X_s_gpu = _upload_csr_int32_gpu(X_s_cpu); del X_s_cpu
-            W0_gpu  = _upload_csr_int32_gpu(W0_s_cpu); del W0_s_cpu
-            W1_re_gpu, W1_im_gpu = _upload_w1_split_gpu(W1_s_cpu); del W1_s_cpu
+            if keep_s is None:
+                X_s_gpu = _upload_csr_int32_gpu(X_s_cpu); del X_s_cpu
+                W0_gpu  = _upload_csr_int32_gpu(W0_s_cpu); del W0_s_cpu
+                W1_re_gpu, W1_im_gpu = _upload_w1_split_gpu(W1_s_cpu); del W1_s_cpu
+                X_core_gpu = X_s_gpu
+            else:
+                del X_s_cpu, W0_s_cpu, W1_s_cpu
+                X_s_gpu = _upload_csr_int32_gpu(X_pack);  del X_pack
+                W0_gpu  = _upload_csr_int32_gpu(W0_pack); del W0_pack
+                W1_re_gpu, W1_im_gpu = _upload_w1_split_gpu(W1_pack); del W1_pack
+                core_nnz = int(X_s_gpu.indptr[n_keep].get())
+                X_core_gpu = csp.csr_matrix(
+                    (X_s_gpu.data[:core_nnz],
+                     X_s_gpu.indices[:core_nnz],
+                     X_s_gpu.indptr[:n_keep + 1]),
+                    shape=(n_keep, n_self),
+                )
 
-            mu_x_s = cp.asarray(X_s_gpu.mean(axis=0)).ravel()
+            mu_x_s = cp.asarray(X_core_gpu.mean(axis=0)).ravel()
 
             C_ss_s = cp.zeros((n_self, n_self), dtype=cp.float32)
             _spca.gram_csr_upper(
-                X_s_gpu.indptr, X_s_gpu.indices, X_s_gpu.data,
-                nrows=n_s, ncols=n_self, out=C_ss_s,
+                X_core_gpu.indptr, X_core_gpu.indices, X_core_gpu.data,
+                nrows=n_keep, ncols=n_self, out=C_ss_s,
                 stream=cp.cuda.get_current_stream().ptr,
             )
             _spca.copy_upper_to_lower(out=C_ss_s, ncols=n_self,
@@ -2083,11 +2407,11 @@ def _build_banksy_cov_zarr_gpu_agf(input_zarr, n_genes, W, W_agf, sample_slices,
             a0     = None
             sum_da = cp.zeros(n_agf, dtype=cp.float64)
 
-            for i in range(0, n_s, chunk_size):
-                j        = min(i + chunk_size, n_s)
+            for i in range(0, n_keep, chunk_size):
+                j        = min(i + chunk_size, n_keep)
                 h0_chunk = (W0_gpu[i:j, :] @ X_s_gpu).toarray()
                 h0_chunk -= mu_n_s
-                x_chunk  = X_s_gpu[i:j].toarray()
+                x_chunk  = X_core_gpu[i:j].toarray()
                 h1_re    = (W1_re_gpu[i:j, :] @ X_s_gpu).toarray()
                 h1_im    = (W1_im_gpu[i:j, :] @ X_s_gpu).toarray()
                 a_chunk  = cp.hypot(h1_re, h1_im, out=h1_re); del h1_im
@@ -2102,13 +2426,18 @@ def _build_banksy_cov_zarr_gpu_agf(input_zarr, n_genes, W, W_agf, sample_slices,
                 C_ha_s  += h0_chunk.T @ a_chunk
                 del h0_chunk, x_chunk, a_chunk
 
-            del X_s_gpu, W0_gpu, W1_re_gpu, W1_im_gpu
+            del X_core_gpu, X_s_gpu, W0_gpu, W1_re_gpu, W1_im_gpu
 
         else:
-            # Tiled path: full-sample means on CPU first
-            mu_x_f64  = np.asarray(X_s_cpu.sum(axis=0)).ravel().astype(np.float64) / n_s
-            w_col_sum = np.asarray(W0_s_cpu.sum(axis=0)).ravel().astype(np.float64)
-            mu_n_f64  = np.asarray(w_col_sum @ X_s_cpu).ravel().astype(np.float64) / n_s
+            # Tiled path: means over the KEPT cells; w_col_sum uses W's kept
+            # ROWS with all columns so the halo still feeds mu_n.
+            if keep_s is None:
+                mu_x_f64  = np.asarray(X_s_cpu.sum(axis=0)).ravel().astype(np.float64) / n_keep
+                w_col_sum = np.asarray(W0_s_cpu.sum(axis=0)).ravel().astype(np.float64)
+            else:
+                mu_x_f64  = np.asarray(X_s_cpu[keep_s].sum(axis=0)).ravel().astype(np.float64) / n_keep
+                w_col_sum = np.asarray(W0_s_cpu[keep_s].sum(axis=0)).ravel().astype(np.float64)
+            mu_n_f64  = np.asarray(w_col_sum @ X_s_cpu).ravel().astype(np.float64) / n_keep
             del w_col_sum
             mu_x_s = cp.asarray(mu_x_f64, dtype=cp.float32)
             mu_n_s = cp.asarray(mu_n_f64, dtype=cp.float32)
@@ -2124,7 +2453,8 @@ def _build_banksy_cov_zarr_gpu_agf(input_zarr, n_genes, W, W_agf, sample_slices,
             sum_da    = cp.zeros(n_agf, dtype=cp.float64)
 
             for core, X_tile_cpu, W0_tile_cpu, W1_tile_cpu in _iter_safe_spatial_tiles(
-                    X_s_cpu, W0_s_cpu, coords_s, max_tile_nnz, n_tiles, W1_s_cpu=W1_s_cpu):
+                    X_s_cpu, W0_s_cpu, coords_s, max_tile_nnz, n_tiles,
+                    W1_s_cpu=W1_s_cpu, core_indices=keep_s):
                 n_core      = len(core)
                 X_tile_gpu  = _upload_csr_int32_gpu(X_tile_cpu);  del X_tile_cpu
                 W0_tile_gpu = _upload_csr_int32_gpu(W0_tile_cpu); del W0_tile_cpu
@@ -2220,7 +2550,8 @@ def _build_banksy_cov_zarr_gpu_agf(input_zarr, n_genes, W, W_agf, sample_slices,
 def _build_banksy_cov_zarr_gpu(input_zarr, n_genes, W, sample_slices,
                                       lambda_val, chunk_size, gene_indices=None,
                                       max_tile_nnz=800_000_000, n_tiles=None,
-                                      spatial_coords=None, W_agf=None):
+                                      spatial_coords=None, W_agf=None,
+                                      keep_locals=None):
     """GPU single-pass covariance; only valid for zscore='per_batch'.
 
     H pre-centered before GEMM (1 sparse matvec for mu_n) → no n*outer(mu,mu)
@@ -2246,7 +2577,7 @@ def _build_banksy_cov_zarr_gpu(input_zarr, n_genes, W, sample_slices,
             input_zarr, n_genes, W, W_agf, sample_slices,
             lambda_val, chunk_size, gene_indices=gene_indices,
             max_tile_nnz=max_tile_nnz, n_tiles=n_tiles,
-            spatial_coords=spatial_coords,
+            spatial_coords=spatial_coords, keep_locals=keep_locals,
         )
 
     n_feat    = n_self + n_nbr
@@ -2264,32 +2595,69 @@ def _build_banksy_cov_zarr_gpu(input_zarr, n_genes, W, sample_slices,
     sn_nbr_all  = np.empty((n_samp, n_nbr),  dtype=np.float32)
 
     for s, (start, end) in enumerate(sample_slices):
-        n_s     = end - start
+        n_s_full = end - start
+        keep_s   = None if keep_locals is None else keep_locals[s]
+        n_keep   = n_s_full if keep_s is None else len(keep_s)
+        n_s      = n_keep          # every statistic below divides by this
         X_s_cpu = _load_csr_from_zarr(input_zarr, start, end, n_genes, gene_indices)
         W_s_cpu = _csr_diag_block(W, start, end)
         coords_s = spatial_coords[start:end] if spatial_coords is not None else None
-        print(f"  [gram_gpu {s+1}/{n_samp}] cells {start}:{end}  nnz={X_s_cpu.nnz}", flush=True)
+        print(f"  [gram_gpu {s+1}/{n_samp}] cells {start}:{end}"
+              + ("" if keep_s is None else f"  (keep={n_keep}/{n_s_full})")
+              + f"  nnz={X_s_cpu.nnz}", flush=True)
 
-        needs_tiling = (
-            (n_tiles is not None and n_tiles > 1)
-            or (X_s_cpu.nnz > max_tile_nnz)
-            or (X_s_cpu.nnz >= np.iinfo(np.int32).max)
-        )
+        # Subset mode: pack core + exact halo FIRST, so the tiling decision is
+        # made on the nnz actually uploaded. Dropping most of a sample often
+        # takes it below max_tile_nnz, and unrelated filtered-out cells never
+        # reach the GPU at all.
+        X_pack = W_pack = None
+        if keep_s is not None and (n_tiles is None or n_tiles <= 1):
+            X_pack, W_pack, _ = _build_tile_csr(X_s_cpu, W_s_cpu, keep_s)
+            needs_tiling = (
+                (X_pack.nnz > max_tile_nnz)
+                or (X_pack.nnz >= np.iinfo(np.int32).max)
+                or (W_pack.nnz >= np.iinfo(np.int32).max)
+            )
+            if needs_tiling:
+                del X_pack, W_pack
+                X_pack = W_pack = None
+        else:
+            needs_tiling = (
+                (n_tiles is not None and n_tiles > 1)
+                or (X_s_cpu.nnz > max_tile_nnz)
+                or (X_s_cpu.nnz >= np.iinfo(np.int32).max)
+                or (W_s_cpu.nnz >= np.iinfo(np.int32).max)
+            )
 
         if not needs_tiling:
             # Fast single-upload path
-            X_s_gpu = _upload_csr_int32_gpu(X_s_cpu)
-            W_s_gpu = _upload_csr_int32_gpu(W_s_cpu)
-            del X_s_cpu, W_s_cpu
+            if keep_s is None:
+                X_s_gpu = _upload_csr_int32_gpu(X_s_cpu)
+                W_s_gpu = _upload_csr_int32_gpu(W_s_cpu)
+                del X_s_cpu, W_s_cpu
+                X_core_gpu = X_s_gpu
+            else:
+                del X_s_cpu, W_s_cpu
+                # X_pack rows: [0:n_keep] kept cells, then the exact halo.
+                # W_pack is (n_keep, len(read)) so H0 still sees the halo.
+                X_s_gpu = _upload_csr_int32_gpu(X_pack); del X_pack
+                W_s_gpu = _upload_csr_int32_gpu(W_pack); del W_pack
+                core_nnz = int(X_s_gpu.indptr[n_keep].get())
+                X_core_gpu = csp.csr_matrix(
+                    (X_s_gpu.data[:core_nnz],
+                     X_s_gpu.indices[:core_nnz],
+                     X_s_gpu.indptr[:n_keep + 1]),
+                    shape=(n_keep, n_self),
+                )
 
             # Per-sample μ_x on GPU — O(nnz) sparse op, no densification
-            mu_x_s = cp.asarray(X_s_gpu.mean(axis=0)).ravel()
+            mu_x_s = cp.asarray(X_core_gpu.mean(axis=0)).ravel()
 
             # XᵀX (sparse CUDA kernel) − n*μμᵀ → std_x from diagonal
             C_ss_s = cp.zeros((n_self, n_self), dtype=cp.float32)
             _spca.gram_csr_upper(
-                X_s_gpu.indptr, X_s_gpu.indices, X_s_gpu.data,
-                nrows=n_s, ncols=n_self, out=C_ss_s,
+                X_core_gpu.indptr, X_core_gpu.indices, X_core_gpu.data,
+                nrows=n_keep, ncols=n_self, out=C_ss_s,
                 stream=cp.cuda.get_current_stream().ptr,
             )
             _spca.copy_upper_to_lower(out=C_ss_s, ncols=n_self,
@@ -2308,11 +2676,11 @@ def _build_banksy_cov_zarr_gpu(input_zarr, n_genes, W, sample_slices,
             # Chunk loop: pre-center H → no sum_h / sum_sq_h accumulation
             C_hh_s = cp.zeros((n_nbr, n_nbr), dtype=cp.float32)
             C_sh_s = cp.zeros((n_self, n_nbr), dtype=cp.float32)
-            for i in range(0, n_s, chunk_size):
-                j       = min(i + chunk_size, n_s)
+            for i in range(0, n_keep, chunk_size):
+                j       = min(i + chunk_size, n_keep)
                 h_chunk = (W_s_gpu[i:j, :] @ X_s_gpu).toarray()
                 h_chunk -= mu_n_s
-                x_chunk  = X_s_gpu[i:j].toarray()
+                x_chunk  = X_core_gpu[i:j].toarray()
                 C_hh_s  += h_chunk.T @ h_chunk
                 C_sh_s  += x_chunk.T @ h_chunk
 
@@ -2322,14 +2690,20 @@ def _build_banksy_cov_zarr_gpu(input_zarr, n_genes, W, sample_slices,
 
             C_hh += (C_hh_s / sn_s[:, None]) / sn_s[None, :]
             C_sh += (C_sh_s / sx_s[:, None]) / sn_s[None, :]
-            del C_hh_s, C_sh_s, X_s_gpu, W_s_gpu
+            del C_hh_s, C_sh_s, X_core_gpu, X_s_gpu, W_s_gpu
             cp.cuda.Stream.null.synchronize()
 
         else:
-            # Tiled path: compute exact full-sample means on CPU in float64
-            mu_x_f64  = np.asarray(X_s_cpu.sum(axis=0)).ravel().astype(np.float64) / n_s
-            w_col_sum = np.asarray(W_s_cpu.sum(axis=0)).ravel().astype(np.float64)
-            mu_n_f64  = np.asarray(w_col_sum @ X_s_cpu).ravel().astype(np.float64) / n_s
+            # Tiled path: exact means over the KEPT cells, CPU float64.
+            # w_col_sum comes from W's kept ROWS but all columns, so the
+            # halo still contributes to mu_n.
+            if keep_s is None:
+                mu_x_f64  = np.asarray(X_s_cpu.sum(axis=0)).ravel().astype(np.float64) / n_keep
+                w_col_sum = np.asarray(W_s_cpu.sum(axis=0)).ravel().astype(np.float64)
+            else:
+                mu_x_f64  = np.asarray(X_s_cpu[keep_s].sum(axis=0)).ravel().astype(np.float64) / n_keep
+                w_col_sum = np.asarray(W_s_cpu[keep_s].sum(axis=0)).ravel().astype(np.float64)
+            mu_n_f64  = np.asarray(w_col_sum @ X_s_cpu).ravel().astype(np.float64) / n_keep
             del w_col_sum
             mu_x_s = cp.asarray(mu_x_f64, dtype=cp.float32)
             mu_n_s = cp.asarray(mu_n_f64, dtype=cp.float32)
@@ -2340,7 +2714,8 @@ def _build_banksy_cov_zarr_gpu(input_zarr, n_genes, W, sample_slices,
             C_sh_s    = cp.zeros((n_self, n_nbr),  dtype=cp.float32)
 
             for core, X_tile_cpu, W_tile_cpu, _w1_unused in _iter_safe_spatial_tiles(
-                    X_s_cpu, W_s_cpu, coords_s, max_tile_nnz, n_tiles):
+                    X_s_cpu, W_s_cpu, coords_s, max_tile_nnz, n_tiles,
+                    core_indices=keep_s):
                 n_core     = len(core)
                 X_tile_gpu = _upload_csr_int32_gpu(X_tile_cpu); del X_tile_cpu
                 W_tile_gpu = _upload_csr_int32_gpu(W_tile_cpu); del W_tile_cpu
@@ -2374,10 +2749,10 @@ def _build_banksy_cov_zarr_gpu(input_zarr, n_genes, W, sample_slices,
             del C_ss_tile, X_s_cpu, W_s_cpu
             _spca.copy_upper_to_lower(out=C_ss_s, ncols=n_self,
                                       stream=cp.cuda.get_current_stream().ptr)
-            C_ss_s -= cp.float32(n_s) * cp.outer(mu_x_s, mu_x_s)
-            std_x_s = cp.sqrt(cp.maximum(cp.diag(C_ss_s) / cp.float32(n_s), cp.float32(0.0)))
+            C_ss_s -= cp.float32(n_keep) * cp.outer(mu_x_s, mu_x_s)
+            std_x_s = cp.sqrt(cp.maximum(cp.diag(C_ss_s) / cp.float32(n_keep), cp.float32(0.0)))
             sx_s    = cp.where(std_x_s == 0, cp.float32(1.0), std_x_s) + cp.float32(1e-10)
-            std_n_s = cp.sqrt(cp.maximum(cp.diag(C_hh_s) / cp.float32(n_s), cp.float32(0.0)))
+            std_n_s = cp.sqrt(cp.maximum(cp.diag(C_hh_s) / cp.float32(n_keep), cp.float32(0.0)))
             sn_s    = cp.where(std_n_s == 0, cp.float32(1.0), std_n_s) + cp.float32(1e-10)
 
             inv_sx = cp.float32(1.0) / sx_s
@@ -2410,7 +2785,8 @@ def _pca_gram_gpu_asym(X_csr_self, X_csr_nbr, W, lambda_val,
                                     chunk_size=20_000,
                                     input_zarr=None, n_genes=None, gene_indices=None,
                                     max_tile_nnz=800_000_000, n_tiles=None,
-                                    spatial_coords=None, W_agf=None):
+                                    spatial_coords=None, W_agf=None,
+                                    subset_idx=None):
     """BANKSY PCA via single-pass GPU covariance + cuSOLVER eigh.
     Requires input_zarr (zarr-streaming mode only). Fuses stats + covariance into
     one zarr read per sample. Recovery step identical to gram_gpu.
@@ -2435,6 +2811,24 @@ def _pca_gram_gpu_asym(X_csr_self, X_csr_nbr, W, lambda_val,
     n_self  = len(gene_indices) if gene_indices is not None else n_genes
     n_nbr   = n_self
     n_cells = sample_slices[-1][1]
+
+    # Subset mode (spec 1.3): W and the zarr stay FULL-object. We only narrow
+    # which cells are treated as cells to embed; every tile still pulls its
+    # exact halo from the full data, so H0 = W[keep] @ X_full and cells
+    # filtered out upstream keep contributing to their neighbours.
+    keep_locals = sub_slices = None
+    if subset_idx is not None:
+        active_slices, keep_locals, sub_slices, _ = _partition_subset_by_sample(
+            sample_slices, subset_idx)
+        n_skipped = len(sample_slices) - len(active_slices)
+        sample_slices = active_slices
+        n_cells_out = int(len(subset_idx))
+        print(f"  subset: {n_cells_out} of {n_cells} cells kept across "
+              f"{len(sample_slices)} samples"
+              + (f" ({n_skipped} sample(s) have no kept cells, skipped)"
+                 if n_skipped else ""), flush=True)
+    else:
+        n_cells_out = n_cells
     n_agf   = n_self if W_agf is not None else 0
     n_feat  = n_self + n_nbr + n_agf
     scale_own = float(np.sqrt(1.0 - lambda_val))
@@ -2449,7 +2843,7 @@ def _pca_gram_gpu_asym(X_csr_self, X_csr_nbr, W, lambda_val,
         input_zarr, n_genes, W, sample_slices,
         lambda_val, chunk_size, gene_indices=gene_indices,
         max_tile_nnz=max_tile_nnz, n_tiles=n_tiles, spatial_coords=spatial_coords,
-        W_agf=W_agf,
+        W_agf=W_agf, keep_locals=keep_locals,
     )
     _mon_cov.stop()
     print(f"  Cov built.  peak_rss={_mon_cov.peak_rss:.2f} GB", flush=True)
@@ -2463,7 +2857,7 @@ def _pca_gram_gpu_asym(X_csr_self, X_csr_nbr, W, lambda_val,
     _mon_eig = MemMonitor(interval=0.5).start()
     eigenvalues_gpu, U_feat_gpu = cp.linalg.eigh(C_gpu)
     _mon_eig.stop()
-    total_var = float(cp.trace(C_gpu)) / n_cells
+    total_var = float(cp.trace(C_gpu)) / n_cells_out
     del C_gpu
 
     eigenvalues = np.maximum(cp.asnumpy(eigenvalues_gpu[::-1][:n_comps]), 0.0)
@@ -2478,19 +2872,47 @@ def _pca_gram_gpu_asym(X_csr_self, X_csr_nbr, W, lambda_val,
         U3_gpu = U_feat_gpu[n_self+n_nbr:, :]       * scale_a
 
     print(f"  Recovery (GPU 1-pass, vectorised): {len(sample_slices)} samples ...", flush=True)
-    embeddings = np.empty((n_cells, n_comps), dtype=np.float32)
+    embeddings = np.empty((n_cells_out, n_comps), dtype=np.float32)
 
     for s, (start, end) in enumerate(sample_slices):
-        n_s      = end - start
+        n_s_full = end - start
+        keep_s   = None if keep_locals is None else keep_locals[s]
+        n_keep   = n_s_full if keep_s is None else len(keep_s)
+        n_s      = n_keep
         X_s_cpu  = _load_csr_from_zarr(input_zarr, start, end, n_genes, gene_indices)
         W_s_cpu  = _csr_diag_block(W, start, end)
         coords_s = spatial_coords[start:end] if spatial_coords is not None else None
 
-        needs_tiling = (
-            (n_tiles is not None and n_tiles > 1)
-            or (X_s_cpu.nnz > max_tile_nnz)
-            or (X_s_cpu.nnz >= np.iinfo(np.int32).max)
-        )
+        # Output rows for this sample. In subset mode a tile's `core` holds
+        # local indices into the FULL sample, so map them to output rows.
+        if keep_s is None:
+            out_lo, out_hi = start, end
+            row_of_local   = None
+        else:
+            out_lo, out_hi = sub_slices[s]
+            row_of_local   = np.full(n_s_full, -1, dtype=np.int64)
+            row_of_local[keep_s] = np.arange(out_lo, out_hi, dtype=np.int64)
+
+        X_pack = W0_pack = W1_pack = None
+        if keep_s is not None and (n_tiles is None or n_tiles <= 1):
+            X_pack, W0_pack, W1_pack = _build_tile_csr(
+                X_s_cpu, W_s_cpu, keep_s,
+                _csr_diag_block(W_agf, start, end) if W_agf is not None else None)
+            needs_tiling = (
+                (X_pack.nnz > max_tile_nnz)
+                or (X_pack.nnz >= np.iinfo(np.int32).max)
+                or (W0_pack.nnz >= np.iinfo(np.int32).max)
+                or (W1_pack is not None and W1_pack.nnz >= np.iinfo(np.int32).max)
+            )
+            if needs_tiling:
+                del X_pack, W0_pack, W1_pack
+                X_pack = W0_pack = W1_pack = None
+        else:
+            needs_tiling = (
+                (n_tiles is not None and n_tiles > 1)
+                or (X_s_cpu.nnz > max_tile_nnz)
+                or (X_s_cpu.nnz >= np.iinfo(np.int32).max)
+            )
 
         sx     = cp.asarray(sx_self_all[s])
         sn     = cp.asarray(sn_nbr_all[s])
@@ -2504,17 +2926,31 @@ def _pca_gram_gpu_asym(X_csr_self, X_csr_nbr, W, lambda_val,
             offset = mu_x_s @ U1s + mu_n_s @ U2s
 
             if not needs_tiling:
-                X_s_gpu = _upload_csr_int32_gpu(X_s_cpu); del X_s_cpu
-                W_s_gpu = _upload_csr_int32_gpu(W_s_cpu); del W_s_cpu
+                if keep_s is None:
+                    X_s_gpu = _upload_csr_int32_gpu(X_s_cpu); del X_s_cpu
+                    W_s_gpu = _upload_csr_int32_gpu(W_s_cpu); del W_s_cpu
+                    X_core_gpu = X_s_gpu
+                else:
+                    del X_s_cpu, W_s_cpu
+                    X_s_gpu = _upload_csr_int32_gpu(X_pack); del X_pack
+                    W_s_gpu = _upload_csr_int32_gpu(W0_pack); del W0_pack
+                    core_nnz = int(X_s_gpu.indptr[n_keep].get())
+                    X_core_gpu = csp.csr_matrix(
+                        (X_s_gpu.data[:core_nnz],
+                         X_s_gpu.indices[:core_nnz],
+                         X_s_gpu.indptr[:n_keep + 1]),
+                        shape=(n_keep, n_self),
+                    )
                 emb_s = (
-                    X_s_gpu @ U1s - (mu_x_s @ U1s)
+                    X_core_gpu @ U1s - (mu_x_s @ U1s)
                     + W_s_gpu @ (X_s_gpu @ U2s) - (mu_n_s @ U2s)
                 )
-                embeddings[start:end, :] = cp.asnumpy(emb_s)
-                del emb_s, X_s_gpu, W_s_gpu
+                embeddings[out_lo:out_hi, :] = cp.asnumpy(emb_s)
+                del emb_s, X_core_gpu, X_s_gpu, W_s_gpu
             else:
                 for core, X_tile_cpu, W_tile_cpu, _w1u in _iter_safe_spatial_tiles(
-                        X_s_cpu, W_s_cpu, coords_s, max_tile_nnz, n_tiles):
+                        X_s_cpu, W_s_cpu, coords_s, max_tile_nnz, n_tiles,
+                        core_indices=keep_s):
                     n_core     = len(core)
                     X_tile_gpu = _upload_csr_int32_gpu(X_tile_cpu); del X_tile_cpu
                     W_tile_gpu = _upload_csr_int32_gpu(W_tile_cpu); del W_tile_cpu
@@ -2526,7 +2962,8 @@ def _pca_gram_gpu_asym(X_csr_self, X_csr_nbr, W, lambda_val,
                         shape=(n_core, n_self),
                     )
                     emb_tile = (X_core_gpu @ U1s) + (W_tile_gpu @ (X_tile_gpu @ U2s)) - offset
-                    embeddings[start + core, :] = cp.asnumpy(emb_tile)
+                    _rows = (start + core) if row_of_local is None else row_of_local[core]
+                    embeddings[_rows, :] = cp.asnumpy(emb_tile)
                     del emb_tile, X_core_gpu, X_tile_gpu, W_tile_gpu
                 del X_s_cpu, W_s_cpu
 
@@ -2539,22 +2976,37 @@ def _pca_gram_gpu_asym(X_csr_self, X_csr_nbr, W, lambda_val,
             offset   = mu_x_s @ U1s + mu_n_s @ U2s + mu_a_s @ U3s
 
             if not needs_tiling:
-                X_s_gpu  = _upload_csr_int32_gpu(X_s_cpu); del X_s_cpu
-                W0_gpu   = _upload_csr_int32_gpu(W_s_cpu); del W_s_cpu
-                W1_re_gpu, W1_im_gpu = _upload_w1_split_gpu(W1_s_cpu); del W1_s_cpu
+                if keep_s is None:
+                    X_s_gpu  = _upload_csr_int32_gpu(X_s_cpu); del X_s_cpu
+                    W0_gpu   = _upload_csr_int32_gpu(W_s_cpu); del W_s_cpu
+                    W1_re_gpu, W1_im_gpu = _upload_w1_split_gpu(W1_s_cpu); del W1_s_cpu
+                    X_core_gpu = X_s_gpu
+                else:
+                    del X_s_cpu, W_s_cpu, W1_s_cpu
+                    X_s_gpu = _upload_csr_int32_gpu(X_pack);  del X_pack
+                    W0_gpu  = _upload_csr_int32_gpu(W0_pack); del W0_pack
+                    W1_re_gpu, W1_im_gpu = _upload_w1_split_gpu(W1_pack); del W1_pack
+                    core_nnz = int(X_s_gpu.indptr[n_keep].get())
+                    X_core_gpu = csp.csr_matrix(
+                        (X_s_gpu.data[:core_nnz],
+                         X_s_gpu.indices[:core_nnz],
+                         X_s_gpu.indptr[:n_keep + 1]),
+                        shape=(n_keep, n_self),
+                    )
 
-                emb_s = X_s_gpu @ U1s + W0_gpu @ (X_s_gpu @ U2s) - offset
-                for i in range(0, n_s, chunk_size):
-                    j     = min(i + chunk_size, n_s)
+                emb_s = X_core_gpu @ U1s + W0_gpu @ (X_s_gpu @ U2s) - offset
+                for i in range(0, n_keep, chunk_size):
+                    j     = min(i + chunk_size, n_keep)
                     h1_re = (W1_re_gpu[i:j, :] @ X_s_gpu).toarray()
                     h1_im = (W1_im_gpu[i:j, :] @ X_s_gpu).toarray()
                     a_c   = cp.hypot(h1_re, h1_im, out=h1_re); del h1_im
                     emb_s[i:j, :] += a_c @ U3s; del a_c
-                embeddings[start:end, :] = cp.asnumpy(emb_s)
-                del emb_s, X_s_gpu, W0_gpu, W1_re_gpu, W1_im_gpu
+                embeddings[out_lo:out_hi, :] = cp.asnumpy(emb_s)
+                del emb_s, X_core_gpu, X_s_gpu, W0_gpu, W1_re_gpu, W1_im_gpu
             else:
                 for core, X_tile_cpu, W0_tile_cpu, W1_tile_cpu in _iter_safe_spatial_tiles(
-                        X_s_cpu, W_s_cpu, coords_s, max_tile_nnz, n_tiles, W1_s_cpu=W1_s_cpu):
+                        X_s_cpu, W_s_cpu, coords_s, max_tile_nnz, n_tiles,
+                        W1_s_cpu=W1_s_cpu, core_indices=keep_s):
                     n_core      = len(core)
                     X_tile_gpu  = _upload_csr_int32_gpu(X_tile_cpu);  del X_tile_cpu
                     W0_tile_gpu = _upload_csr_int32_gpu(W0_tile_cpu); del W0_tile_cpu
@@ -2573,12 +3025,13 @@ def _pca_gram_gpu_asym(X_csr_self, X_csr_nbr, W, lambda_val,
                         h1_im = (W1_im_gpu[i:j, :] @ X_tile_gpu).toarray()
                         a_c   = cp.hypot(h1_re, h1_im, out=h1_re); del h1_im
                         emb_tile[i:j, :] += a_c @ U3s; del a_c
-                    embeddings[start + core, :] = cp.asnumpy(emb_tile)
+                    _rows = (start + core) if row_of_local is None else row_of_local[core]
+                    embeddings[_rows, :] = cp.asnumpy(emb_tile)
                     del emb_tile, X_core_gpu, X_tile_gpu, W0_tile_gpu, W1_re_gpu, W1_im_gpu
                 del X_s_cpu, W_s_cpu, W1_s_cpu
 
-    ev  = eigenvalues / n_cells
-    evr = eigenvalues / (total_var * n_cells)
+    ev  = eigenvalues / n_cells_out
+    evr = eigenvalues / (total_var * n_cells_out)
     return embeddings, ev, evr
 
 
@@ -2590,7 +3043,11 @@ def _pca_linop_gpu_asym(X_csr_self, X_csr_nbr, W, lambda_val,
                          X_mean, X_std, nbr_mean, nbr_std, n_comps,
                          zscore, sample_slices,
                          mu_self, std_self, mu_nbr, std_nbr,
-                         dtype_str='float32'):
+                         dtype_str='float32',
+                         subset_idx=None, total_var=None):
+    """subset_idx: FULL-object row indices to embed. W stays full and only
+    its ROWS are sliced, so H0 = W[keep] @ X_full. See _pca_linop_cpu_asym.
+    """
     import cupy as cp
     import cupyx.scipy.sparse as csp
     from cupyx.scipy.sparse.linalg import LinearOperator as CuLinOp, svds as cu_svds
@@ -2603,13 +3060,27 @@ def _pca_linop_gpu_asym(X_csr_self, X_csr_nbr, W, lambda_val,
     scale_own = dtype(np.sqrt(1.0 - lambda_val))
     scale_nbr = dtype(np.sqrt(lambda_val))
 
+    keep_locals = sub_slices = None
+    if subset_idx is None:
+        n_cells_out = n_cells
+    else:
+        n_cells_out = int(len(subset_idx))
+        if zscore == 'per_batch':
+            # sample_slices here is already the ACTIVE list from the caller.
+            _, keep_locals, sub_slices, _ = _partition_subset_by_sample(
+                sample_slices, subset_idx)
+
     print("  Transferring W to GPU ...", flush=True)
-    W_gpu      = csp.csr_matrix(W.astype(np_dtype))
+    _W_rows    = W if subset_idx is None else W[subset_idx]   # ROWS ONLY
+    W_gpu      = csp.csr_matrix(_W_rows.astype(np_dtype))
     Wt_gpu     = csp.csr_matrix(W_gpu.T)
+    del _W_rows
 
     if zscore == 'global':
         print("  Transferring X to GPU (global mode) ...", flush=True)
-        X_self_gpu = csp.csr_matrix(X_csr_self.astype(np_dtype))
+        X_self_gpu = csp.csr_matrix(
+            (X_csr_self if subset_idx is None
+             else X_csr_self[subset_idx]).astype(np_dtype))
         X_nbr_gpu  = csp.csr_matrix(X_csr_nbr.astype(np_dtype))
         sx         = cp.asarray((X_std    + 1e-10).astype(np_dtype))
         sn         = cp.asarray((nbr_std  + 1e-10).astype(np_dtype))
@@ -2637,12 +3108,23 @@ def _pca_linop_gpu_asym(X_csr_self, X_csr_nbr, W, lambda_val,
 
     else:  # per_batch — precompute block slices on GPU
         print(f"  Building {len(sample_slices)} GPU block slices ...", flush=True)
-        X_self_gpu_blocks = [csp.csr_matrix(X_csr_self[s:e].astype(np_dtype))
-                             for s, e in sample_slices]
+        # self block + W rows narrow to the kept cells; the nbr block stays
+        # FULL so filtered-out neighbours still contribute to H0.
+        def _keep(i):
+            return None if keep_locals is None else keep_locals[i]
+        X_self_gpu_blocks = [
+            csp.csr_matrix((X_csr_self[s:e] if _keep(i) is None
+                            else X_csr_self[s:e][_keep(i)]).astype(np_dtype))
+            for i, (s, e) in enumerate(sample_slices)]
         X_nbr_gpu_blocks  = [csp.csr_matrix(X_csr_nbr[s:e].astype(np_dtype))
                              for s, e in sample_slices]
-        W_gpu_blocks      = [csp.csr_matrix(W[s:e, s:e].astype(np_dtype))
-                             for s, e in sample_slices]
+        W_gpu_blocks      = [
+            csp.csr_matrix((W[s:e, s:e] if _keep(i) is None
+                            else W[s:e, s:e][_keep(i)]).astype(np_dtype))
+            for i, (s, e) in enumerate(sample_slices)]
+        Wt_gpu_blocks     = [csp.csr_matrix(b.T) for b in W_gpu_blocks]
+        out_slices        = (sub_slices if sub_slices is not None
+                             else list(sample_slices))
         mu_self_gpu  = [cp.asarray(mu_self[s].astype(np_dtype))
                         for s in range(len(sample_slices))]
         std_self_gpu = [cp.asarray(std_self[s].astype(np_dtype))
@@ -2653,17 +3135,16 @@ def _pca_linop_gpu_asym(X_csr_self, X_csr_nbr, W, lambda_val,
                         for s in range(len(sample_slices))]
         def matvec(v):
             v        = cp.asarray(v, dtype=dtype).ravel()
-            Wt_v     = Wt_gpu @ v
             res_self = cp.zeros(n_self, dtype=dtype)
             res_nbr  = cp.zeros(n_nbr,  dtype=dtype)
-            for s, (start, end) in enumerate(sample_slices):
-                v_s    = v[start:end]
+            for s, (a, b) in enumerate(out_slices):
+                v_s    = v[a:b]
                 vsum_s = v_s.sum()
                 sx_s   = std_self_gpu[s] + dtype(1e-10)
                 sn_s   = std_nbr_gpu[s]  + dtype(1e-10)
                 res_self += (X_self_gpu_blocks[s].T @ v_s
                              - mu_self_gpu[s] * vsum_s) / sx_s
-                res_nbr  += (X_nbr_gpu_blocks[s].T @ Wt_v[start:end]
+                res_nbr  += (X_nbr_gpu_blocks[s].T @ (Wt_gpu_blocks[s] @ v_s)
                              - mu_nbr_gpu[s]  * vsum_s) / sn_s
             return cp.concatenate([res_self * scale_own, res_nbr * scale_nbr])
 
@@ -2671,19 +3152,19 @@ def _pca_linop_gpu_asym(X_csr_self, X_csr_nbr, W, lambda_val,
             u   = cp.asarray(u, dtype=dtype).ravel()
             u1  = u[:n_self] * scale_own
             u2  = u[n_self:] * scale_nbr
-            res = cp.zeros(n_cells, dtype=dtype)
-            for s, (start, end) in enumerate(sample_slices):
+            res = cp.zeros(n_cells_out, dtype=dtype)
+            for s, (a, b) in enumerate(out_slices):
                 sx_s = std_self_gpu[s] + dtype(1e-10)
                 sn_s = std_nbr_gpu[s]  + dtype(1e-10)
                 u1s  = u1 / sx_s
                 u2s  = u2 / sn_s
-                res[start:end] += (X_self_gpu_blocks[s] @ u1s
-                                   - float(mu_self_gpu[s] @ u1s))
-                res[start:end] += (W_gpu_blocks[s] @ (X_nbr_gpu_blocks[s] @ u2s)
-                                   - float(mu_nbr_gpu[s] @ u2s))
+                res[a:b] += (X_self_gpu_blocks[s] @ u1s
+                             - float(mu_self_gpu[s] @ u1s))
+                res[a:b] += (W_gpu_blocks[s] @ (X_nbr_gpu_blocks[s] @ u2s)
+                             - float(mu_nbr_gpu[s] @ u2s))
             return res
 
-    M_op = CuLinOp(shape=(n_self + n_nbr, n_cells),
+    M_op = CuLinOp(shape=(n_self + n_nbr, n_cells_out),
                    matvec=matvec, rmatvec=rmatvec, dtype=dtype)
     print(f"  CuPy LinearOperator shape: {M_op.shape}  k={n_comps}  dtype={dtype}",
           flush=True)
@@ -2696,7 +3177,7 @@ def _pca_linop_gpu_asym(X_csr_self, X_csr_nbr, W, lambda_val,
         del X_self_gpu, X_nbr_gpu
         del sx, sn, mu_over_sx, mu_over_sn, X_mean_g, nbr_mean_g
     else:
-        del X_self_gpu_blocks, X_nbr_gpu_blocks, W_gpu_blocks
+        del X_self_gpu_blocks, X_nbr_gpu_blocks, W_gpu_blocks, Wt_gpu_blocks
         del mu_self_gpu, std_self_gpu, mu_nbr_gpu, std_nbr_gpu
     cp.get_default_memory_pool().free_all_blocks()
 
@@ -2705,9 +3186,10 @@ def _pca_linop_gpu_asym(X_csr_self, X_csr_nbr, W, lambda_val,
     idx = np.argsort(S)[::-1]
     S, Vt = S[idx], Vt[idx, :]
     embeddings = Vt.T * S
-    ev        = S ** 2 / n_cells
-    total_var = n_self * (1.0 - lambda_val) + n_nbr * lambda_val
-    evr       = ev / total_var
+    ev   = S ** 2 / n_cells_out
+    _tv  = (total_var if total_var is not None
+            else n_self * (1.0 - lambda_val) + n_nbr * lambda_val)
+    evr  = ev / _tv
     return embeddings, ev, evr
 
 
@@ -2874,7 +3356,8 @@ def run_banksy_pca(adata, W,
                        gene_indices=None,
                        max_tile_nnz=800_000_000,
                        n_tiles=None,
-                       W_agf=None):
+                       W_agf=None,
+                       subset_idx=None):
     """BANKSY PCA with independent gene filters, optional per-sample Z-scoring,
     and multiple solver backends.
 
@@ -2911,9 +3394,28 @@ def run_banksy_pca(adata, W,
         each dask task — adata.X is never needed. Keeps peak RAM ~constant
         regardless of n_cells. Only valid with zscore='per_batch'.
 
+    subset_idx : array-like of int or bool, or None
+        Round-2 subclustering. Strictly increasing full-object row indices
+        of the cells to KEEP. adata, W and input_zarr must all still cover
+        the FULL object.
+
+        The neighbourhood is preserved: per sample the solver takes
+        W_s[keep_s] -- rows only, every column kept -- and multiplies it
+        against the full X_s, so cells filtered out in a previous round
+        still contribute their expression to H0 (and to |H1| under AGF) and
+        every row of W still sums to 1. Cutting W's columns instead would
+        drop those neighbours and leave boundary cells with row sums < 1,
+        or 0 for isolated cells.
+
+        Means, standard deviations, the Gram covariance, eigenvalues and
+        EVR are computed over the len(subset_idx) kept cells only. Samples
+        with no kept cells are skipped. Returned embeddings have shape
+        (len(subset_idx), n_comps), aligned 1-to-1 with subset_idx.
+
     Returns
     -------
-    embeddings : ndarray (n_cells, n_comps)
+    embeddings : ndarray (n_cells_out, n_comps)
+        n_cells_out = len(subset_idx) when subsetting, else n_cells.
     explained_variance : ndarray (n_comps,)
     explained_variance_ratio : ndarray (n_comps,)
     """
@@ -2922,14 +3424,36 @@ def run_banksy_pca(adata, W,
     if zscore not in ('global', 'per_batch'):
         raise ValueError(f"zscore must be 'global' or 'per_batch', got '{zscore}'")
     if W_agf is not None:
-        _agf_solvers = ('gram_gpu', 'gram_gpu',
-                        'gram_cpu', 'gram_cpu')
+        _agf_solvers = ('gram_cpu', 'gram_gpu')
         if solver not in _agf_solvers:
             raise NotImplementedError(
                 f"W_agf (M=1 AGF) requires solver in {_agf_solvers}, got '{solver}'"
             )
         if zscore != 'per_batch':
             raise NotImplementedError("W_agf requires zscore='per_batch'")
+
+    # subset_idx indexes the FULL object, so it is validated against adata,
+    # and W must still be full-shape -- a pre-cut W is the bug this replaces.
+    subset_idx = _normalize_subset_idx(subset_idx, len(adata))
+    if subset_idx is not None:
+        if W.shape[0] != len(adata) or W.shape[1] != len(adata):
+            raise ValueError(
+                f"subset_idx requires the FULL-object W: expected "
+                f"({len(adata)}, {len(adata)}), got {W.shape}. Do not cut W "
+                f"before calling; rows are sliced per sample internally and "
+                f"the columns must stay so filtered-out neighbours still "
+                f"contribute to H0."
+            )
+        if W_agf is not None and W_agf.shape[0] != len(adata):
+            raise ValueError(
+                f"subset_idx requires the FULL-object W_agf: expected "
+                f"{len(adata)} rows, got {W_agf.shape[0]}"
+            )
+        if solver in ('dask_cpu', 'dask_gpu'):
+            raise NotImplementedError(
+                "subset_idx is supported for gram_{cpu,gpu} and "
+                "linop_{cpu,gpu}, not dask_*"
+            )
 
     spatial_coords = (np.asarray(adata.obsm['spatial'])
                       if 'spatial' in adata.obsm else None)
@@ -2940,19 +3464,38 @@ def run_banksy_pca(adata, W,
     # When input_zarr is set for dask_{cpu,gpu}, X is never loaded into RAM.
     # Covers both per_batch (persample_zarr_v2) and global (global_zarr) paths.
     _use_zarr_x = (input_zarr is not None
-                   and solver in ('dask_cpu', 'dask_gpu', 'gram_cpu', 'gram_gpu',
-                                  'gram_cpu', 'gram_gpu'))
+                   and solver in ('dask_cpu', 'dask_gpu', 'gram_cpu', 'gram_gpu'))
 
     if _use_zarr_x:
         import zarr as _zarr_mod
+        # pandas 3 / anndata 0.13 store var/_index as a group with a
+        # 'values' array rather than an array, so read X's own shape first
+        # and only fall back to var/_index.
         _z_meta = _zarr_mod.open_group(input_zarr, mode='r')
-        n_genes_zarr = int(_z_meta['X/indptr'].shape[0] - 1
-                           if 'X/indptr' in _z_meta
-                           else _z_meta['var/_index'].shape[0])
-        # n_genes from var/_index is more reliable
-        n_genes_zarr = int(_z_meta['var/_index'].shape[0])
-        del _z_meta
+        _x_node = _z_meta['X']
+        if 'shape' in _x_node.attrs:
+            n_genes_zarr = int(_x_node.attrs['shape'][1])
+        elif hasattr(_x_node, 'shape') and len(getattr(_x_node, 'shape', ())) == 2:
+            n_genes_zarr = int(_x_node.shape[1])
+        else:
+            _vi = _z_meta['var/_index']
+            n_genes_zarr = int(_vi['values'].shape[0] if 'values' in _vi
+                               else _vi.shape[0])
+        del _z_meta, _x_node
         n_cells = len(adata)
+        # Zarr-streaming solvers honour gene_indices (integer positions)
+        # applied to BOTH halves -- n_nbr = n_self below. They have no
+        # asymmetric gene-set support: genes_self/genes_nbr are only read in
+        # the in-memory branch. Silently ignoring them produced a symmetric
+        # full-panel run where the caller asked for HVG-self.
+        if genes_self is not None or genes_nbr is not None:
+            raise ValueError(
+                f"solver={solver!r} streams X from zarr and does not support "
+                f"asymmetric gene sets: genes_self/genes_nbr are ignored "
+                f"there. Pass gene_indices=<integer positions> for a "
+                f"SYMMETRIC subset of genes (both halves), or use an "
+                f"in-memory solver (linop_cpu/linop_gpu) for a true "
+                f"genes_self=HVG / genes_nbr=all run.")
         n_self  = len(gene_indices) if gene_indices is not None else n_genes_zarr
         n_nbr   = n_self
         X_csr_self = X_csr_nbr = None
@@ -2981,12 +3524,20 @@ def run_banksy_pca(adata, W,
         n_self  = X_csr_self.shape[1]
         n_nbr   = X_csr_nbr.shape[1]
 
+    if (W_agf is not None and not _use_zarr_x
+            and X_csr_nbr is not X_csr_self):
+        raise NotImplementedError(
+            "W_agf requires identical self and neighbour gene sets")
+
     n_agf_feat = n_self if W_agf is not None else 0
-    n_comps = min(n_comps, min(n_cells, n_self + n_nbr + n_agf_feat) - 1)
+    n_cells_eff = len(subset_idx) if subset_idx is not None else n_cells
+    n_comps = min(n_comps, min(n_cells_eff, n_self + n_nbr + n_agf_feat) - 1)
 
     print(f"[run_banksy_pca] solver={solver}  lambda={lambda_val}  "
           f"n_comps={n_comps}  n_self={n_self}  n_nbr={n_nbr}  zscore={zscore}"
-          f"  input_zarr={'yes' if _use_zarr_x else 'no'}",
+          f"  input_zarr={'yes' if _use_zarr_x else 'no'}"
+          + (f"  subset={n_cells_eff:,}/{n_cells:,} cells"
+             if subset_idx is not None else ""),
           flush=True)
 
     # ------------------------------------------------------------------
@@ -3018,6 +3569,18 @@ def run_banksy_pca(adata, W,
                 f"Available: {list(adata.obs.columns)}"
             )
         sample_slices = _get_sample_slices(adata, batch_key)
+        # linop needs the same partition the gram solvers build internally.
+        if subset_idx is not None and solver not in _gram_solvers:
+            _active, _keep_locals, _sub_slices, _ = _partition_subset_by_sample(
+                sample_slices, subset_idx)
+            _n_skipped = len(sample_slices) - len(_active)
+            sample_slices = _active
+            print(f"  subset: {len(subset_idx)} of {len(adata)} cells kept "
+                  f"across {len(sample_slices)} samples"
+                  + (f" ({_n_skipped} sample(s) have no kept cells, skipped)"
+                     if _n_skipped else ""), flush=True)
+        else:
+            _keep_locals = _sub_slices = None
         n_samples     = len(sample_slices)
         if solver in _gram_solvers:
             print(f"1-pass solver: skipping separate stats pass ({n_samples} samples) ...",
@@ -3025,14 +3588,22 @@ def run_banksy_pca(adata, W,
         else:
             print(f"Computing per-sample stats ({n_samples} samples) ...", flush=True)
             if _use_zarr_x:
-                mu_self, std_self, mu_nbr, std_nbr = _per_batch_stats_from_zarr(
+                (mu_self, std_self, mu_nbr, std_nbr,
+                 _n_keep_ps, _sx_raw, _sn_raw) = _per_batch_stats_from_zarr(
                     input_zarr, n_genes_zarr, W, sample_slices, chunk_size,
-                    gene_indices=gene_indices,
+                    gene_indices=gene_indices, keep_locals=_keep_locals,
                 )
             else:
-                mu_self, std_self, mu_nbr, std_nbr = _per_batch_stats(
-                    X_csr_self, X_csr_nbr, W, sample_slices, chunk_size
+                (mu_self, std_self, mu_nbr, std_nbr,
+                 _n_keep_ps, _sx_raw, _sn_raw) = _per_batch_stats(
+                    X_csr_self, X_csr_nbr, W, sample_slices, chunk_size,
+                    keep_locals=_keep_locals,
                 )
+            # Exact total_var, matching gram's trace(C) / n_cells_out even
+            # when a gene is constant within a sample.
+            _n_out = int(_n_keep_ps.sum())
+            _total_var = _per_batch_total_var(_sx_raw, _sn_raw, _n_keep_ps,
+                                              lambda_val, _n_out)
 
     # ------------------------------------------------------------------
     # Dispatch to solver
@@ -3045,6 +3616,8 @@ def run_banksy_pca(adata, W,
             zscore, sample_slices, mu_self, std_self, mu_nbr, std_nbr,
             fp_dtype=_fp,
             linop_svd_solver=linop_svd_solver,
+            subset_idx=subset_idx,
+            total_var=(_total_var if zscore == 'per_batch' else None),
         )
 
     if solver == 'linop_gpu':
@@ -3053,6 +3626,8 @@ def run_banksy_pca(adata, W,
             X_mean, X_std, nbr_mean, nbr_std, n_comps,
             zscore, sample_slices, mu_self, std_self, mu_nbr, std_nbr,
             dtype_str=dtype,
+            subset_idx=subset_idx,
+            total_var=(_total_var if zscore == 'per_batch' else None),
         )
 
     if solver == 'dask_cpu':
@@ -3084,6 +3659,7 @@ def run_banksy_pca(adata, W,
             n_genes=n_genes_zarr if _use_zarr_x else None,
             gene_indices=gene_indices,
             W_agf=W_agf,
+            subset_idx=subset_idx,
         )
 
     if solver == 'gram_gpu':
@@ -3099,33 +3675,6 @@ def run_banksy_pca(adata, W,
             max_tile_nnz=max_tile_nnz, n_tiles=n_tiles,
             spatial_coords=spatial_coords,
             W_agf=W_agf,
-        )
-
-    if solver == 'gram_cpu':
-        if zscore != 'per_batch':
-            raise ValueError("gram_cpu only supports zscore='per_batch'")
-        return _pca_gram_cpu_asym(
-            X_csr_self, X_csr_nbr, W, lambda_val,
-            n_comps, sample_slices,
-            chunk_size=chunk_size, fp_dtype=_fp,
-            input_zarr=input_zarr if _use_zarr_x else None,
-            n_genes=n_genes_zarr if _use_zarr_x else None,
-            gene_indices=gene_indices,
-            W_agf=W_agf,
-        )
-
-    if solver == 'gram_gpu':
-        if zscore != 'per_batch':
-            raise ValueError("gram_gpu only supports zscore='per_batch'")
-        return _pca_gram_gpu_asym(
-            X_csr_self, X_csr_nbr, W, lambda_val,
-            n_comps, sample_slices,
-            chunk_size=chunk_size,
-            input_zarr=input_zarr if _use_zarr_x else None,
-            n_genes=n_genes_zarr if _use_zarr_x else None,
-            gene_indices=gene_indices,
-            max_tile_nnz=max_tile_nnz, n_tiles=n_tiles,
-            spatial_coords=spatial_coords,
-            W_agf=W_agf,
+            subset_idx=subset_idx,
         )
 

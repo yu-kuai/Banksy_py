@@ -31,12 +31,17 @@ Fixes vs the three scripts this replaces
   * neighbors_cluster graph skipped when --leiden_graph umap (was always built)
   * W saved only with explicit --save_w (build is now ~30-60s; default skip)
   * _build_W_from_sorted_fast is the default (fast=True in build_W_block)
-  * subset runs build W on the FULL object and then cut it, restoring the
-    behaviour of sc_dask_pipeline_post_pca_linop_zarr_h5ad_v2_subset.py.
-    Previously Phase 0 wrote a subset zarr, Phase 1 loaded it and Phase 2
-    built W on the subset alone, so the neighbour block described only
-    other subset cells; the subsequent W[subset_idx] then crashed with
-    IndexError because those indices are in full-object space.
+  * subset runs preserve the FULL-TISSUE neighbourhood. W is built on the
+    full object and stays at full shape; run_banksy_pca(subset_idx=...)
+    slices its ROWS only, so H0 = W[keep] @ X_full and cells filtered out
+    upstream still contribute their real expression to their neighbours'
+    neighbour block. X is streamed from src_zarr (full), not dst_zarr.
+    Two earlier versions of this path were wrong: building W on the subset
+    alone (the neighbour block then described only other subset cells), and
+    cutting W to subset x subset (which deletes filtered-out cells from
+    every neighbourhood and breaks W's row normalisation -- sum_j W_ij < 1
+    at the boundary of the kept set, 0 for a kept cell whose neighbours
+    were all removed). See notes/subset_neighborhood_preservation_spec.md.
 
 Usage
 -----
@@ -89,9 +94,8 @@ sys.path.insert(0, os.path.abspath(_SCRIPTS_DIR))
 from banksy_pca_multi import get_sorted_idx, build_W_block
 from banksy_pca_asym import run_banksy_pca
 
-_GPU_SOLVERS = {'linop_gpu', 'dask_gpu', 'gram_gpu', 'gram_gpu'}
-_ZARR_STREAM_SOLVERS = {'gram_gpu', 'gram_gpu',
-                         'gram_cpu', 'dask_cpu'}
+_GPU_SOLVERS = {'linop_gpu', 'dask_gpu', 'gram_gpu'}
+_ZARR_STREAM_SOLVERS = {'gram_gpu', 'gram_cpu', 'dask_cpu'}
 
 
 def _fmt(s):
@@ -381,6 +385,9 @@ if __name__ == '__main__':
                    choices=['seurat_v3', 'seurat', 'cell_ranger'])
     p.add_argument('--hvg_counts_layer', default='counts',
                    help='Zarr layer with raw counts for seurat_v3 HVG.')
+    p.add_argument('--hvg_subsample', type=int, default=None,
+                   help='Rank HVGs on a random subsample of this many cells '
+                        '(gene list only; cell order is irrelevant).')
     # Harmony
     p.add_argument('--harmony_cols', default='sample')
     p.add_argument('--no_harmony', action='store_true')
@@ -453,7 +460,23 @@ if __name__ == '__main__':
     use_zarr_stream = args.solver in _ZARR_STREAM_SOLVERS
     harmony_cols    = [c.strip() for c in args.harmony_cols.split(',')]
     is_subset_run   = args.subset_indices is not None
-    subset_idx      = (np.load(args.subset_indices) if is_subset_run else None)
+    if is_subset_run:
+        if os.path.abspath(src_zarr) == os.path.abspath(dst_zarr):
+            raise ValueError(
+                "--subset_indices requires --input_dir != --output_dir "
+                "(dst_zarr stores the subset while src_zarr keeps the full "
+                "cohort, which is what the neighbour block is built from)")
+        subset_idx = np.load(args.subset_indices)
+        if subset_idx.dtype == bool:
+            subset_idx = np.flatnonzero(subset_idx)
+        subset_idx = np.asarray(subset_idx, dtype=np.int64).ravel()
+        if len(subset_idx) == 0:
+            raise ValueError("--subset_indices is empty")
+        if len(subset_idx) > 1 and np.any(subset_idx[1:] <= subset_idx[:-1]):
+            raise ValueError(
+                "--subset_indices must be strictly increasing (sorted, unique)")
+    else:
+        subset_idx = None
 
     # Read lambda
     if args.lambda_val is not None:
@@ -527,9 +550,11 @@ if __name__ == '__main__':
     spatial_load = read_elem(z_load['obsm/spatial']) if has_spatial else None
 
     # For zarr-streaming solvers X never enters RAM; for others load it now.
-    if use_zarr_stream:
+    if use_zarr_stream or is_subset_run:
         X_load = sp.csr_matrix((len(obs_load), len(var_load)), dtype=np.float32)
-        print(f"  zarr-stream solver — skipping full X load", flush=True)
+        _why = ('zarr-stream solver' if use_zarr_stream
+                else 'subset run uses the full X from src_zarr in Phase 2')
+        print(f"  skipping Phase 1 X load ({_why})", flush=True)
     else:
         print(f"  Loading X ...", flush=True)
         X_load = read_elem(z_load['X'])
@@ -618,12 +643,14 @@ if __name__ == '__main__':
         else:
             adata_w = adata
 
-        if args.save_w and os.path.exists(w_path):
+        w1_path = f"{output_dir}/W1_block.npz"
+        can_load_w = (args.save_w and os.path.exists(w_path)
+                      and (not args.use_agf or os.path.exists(w1_path)))
+        if can_load_w:
             print(f"  Loading W from {w_path} ...", flush=True)
             W = sp.load_npz(w_path)
             W_agf = None
-            w1_path = f"{output_dir}/W1_block.npz"
-            if args.use_agf and os.path.exists(w1_path):
+            if args.use_agf:
                 W_agf = sp.load_npz(w1_path)
                 print(f"  W1 (AGF) loaded  shape={W_agf.shape}  nnz={W_agf.nnz}", flush=True)
             print(f"  W loaded  ({_fmt(time.time()-t_w)})  "
@@ -654,35 +681,144 @@ if __name__ == '__main__':
                     sp.save_npz(w_path, W, compressed=False)
                     print(f"  W saved → {w_path}", flush=True)
 
-        # Cut the full-object W down to the subset rows/cols so PCA sees
-        # subset x subset. subset_idx is in FULL-object coordinates, which is
-        # the space W was just built in.
+        # W STAYS AT FULL-OBJECT SHAPE. Do not cut it to subset x subset.
+        #
+        # run_banksy_pca(subset_idx=...) slices W's ROWS only and keeps every
+        # column, so H0 = W[keep] @ X_full. Cutting the columns as well would
+        # delete the filtered-out cells from each neighbourhood and break W's
+        # row normalisation: sum_j W_ij < 1 at the boundary of the kept set
+        # and exactly 0 for a kept cell all of whose neighbours were removed.
+        # That is the bug this code path previously had.
         if is_subset_run:
-            if adata_w is not adata:
-                del adata_w; gc.collect()
-            _n_before = W.shape[0]
-            W = W[subset_idx][:, subset_idx].tocsr()
-            print(f"  W cut from {_n_before:,} to {W.shape[0]:,} cells "
-                  f"(nnz={W.nnz:,})", flush=True)
-            if W.shape[0] != len(subset_idx):
-                raise RuntimeError(
-                    f"W is {W.shape[0]} rows but the subset has "
-                    f"{len(subset_idx)} cells")
+            if W.shape[0] != W.shape[1]:
+                raise RuntimeError(f"W must be square, got {W.shape}")
+            if subset_idx.max() >= W.shape[0]:
+                raise IndexError(
+                    f"subset_idx max {subset_idx.max():,} exceeds W's "
+                    f"{W.shape[0]:,} rows")
+            print(f"  W kept at full-object shape {W.shape[0]:,}x"
+                  f"{W.shape[1]:,} (nnz={W.nnz:,}); rows will be sliced to "
+                  f"{len(subset_idx):,} inside run_banksy_pca", flush=True)
 
-        # Dtype prep for X (not needed for zarr-stream solvers)
-        if not use_zarr_stream:
-            import ctypes
-            ctypes.CDLL('libc.so.6').malloc_trim(0); gc.collect()
-            adata.X = adata.X.tocsr()
-            if adata.X.dtype != np.float32:
-                adata.X.data = adata.X.data.astype(np.float32, copy=False)
-            if args.fp64 and args.device == 'cpu':
-                adata.X.data = adata.X.data.astype(np.float64)
-                print(f"  X cast to float64 (--fp64)", flush=True)
+        # Which AnnData the PCA sees. For a subset run it must be the FULL
+        # object, because subset_idx is in full-object coordinates and the
+        # per-sample slices come from its obs.
+        if is_subset_run:
+            adata_pca = adata_w
+            if not use_zarr_stream:
+                print(f"  Loading FULL X from {src_zarr} for an in-memory "
+                      f"solver ...", flush=True)
+                _zx = zarr.open_group(src_zarr, mode='r', zarr_format=2)
+                _Xfull = read_elem(_zx['X'])
+                del _zx
+                if not sp.isspmatrix_csr(_Xfull):
+                    _Xfull = sp.csr_matrix(_Xfull)
+                if _Xfull.dtype != np.float32:
+                    _Xfull.data = _Xfull.data.astype(np.float32, copy=False)
+                if args.fp64 and args.device == 'cpu':
+                    _Xfull.data = _Xfull.data.astype(np.float64)
+                adata_pca = ad.AnnData(X=_Xfull, obs=adata_w.obs,
+                                       var=var_load)
+                adata_pca.obsm['spatial'] = adata_w.obsm['spatial']
+                del _Xfull; gc.collect()
+                print(f"  full X loaded  shape={adata_pca.shape}  "
+                      f"dtype={adata_pca.X.dtype}  RSS={_rss_mb()} MB",
+                      flush=True)
+        else:
+            adata_pca = adata
+            # Dtype prep for X (not needed for zarr-stream solvers)
+            if not use_zarr_stream:
+                import ctypes
+                ctypes.CDLL('libc.so.6').malloc_trim(0); gc.collect()
+                adata.X = adata.X.tocsr()
+                if adata.X.dtype != np.float32:
+                    adata.X.data = adata.X.data.astype(np.float32, copy=False)
+                if args.fp64 and args.device == 'cpu':
+                    adata.X.data = adata.X.data.astype(np.float64)
+                    print(f"  X cast to float64 (--fp64)", flush=True)
+                else:
+                    print(f"  X dtype={adata.X.dtype}", flush=True)
+
+        # ------------------------------------------------------------------
+        # HVGs for the SELF half only -- the asymmetric BANKSY case
+        # (genes_self=HVGs, genes_nbr=None) documented at
+        # banksy_pca_asym.py:20. The self half then carries only variable
+        # genes while H0 = W @ X_nbr still averages the FULL panel, so
+        # neighbourhood context is not thinned by the HVG cut.
+        #
+        # For a subset run the ranking is computed on the SUBSET (dst_zarr),
+        # which is the point of subclustering: the genes that vary within
+        # the epithelium are not the genes that separate epithelium from
+        # stroma. The neighbour half still spans every gene in the panel.
+        # ------------------------------------------------------------------
+        genes_self = None
+        if args.n_hvg_self and use_zarr_stream:
+            raise RuntimeError(
+                f"--n_hvg_self {args.n_hvg_self} asks for an ASYMMETRIC BANKSY "
+                f"(HVGs in the self half, all genes in the neighbour half), but "
+                f"--solver {args.solver} streams X from zarr and applies a gene "
+                f"subset to BOTH halves. Pick one:\n"
+                f"  (a) drop --n_hvg_self  -> symmetric full panel, "
+                f"n_self = n_nbr = all genes (what gram_gpu actually ran "
+                f"before this guard existed);\n"
+                f"  (b) --solver linop_gpu / linop_cpu -> true asymmetric "
+                f"HVG-self, at in-memory X cost;\n"
+                f"  (c) add --hvg_symmetric to rank HVGs and apply them to "
+                f"both halves (not yet implemented).")
+        if args.n_hvg_self:
+            print(f"\n  Selecting {args.n_hvg_self} HVGs for the self half "
+                  f"(flavor={args.hvg_flavor}) ...", flush=True)
+            t_hvg = time.time()
+            if args.hvg_flavor == 'seurat_v3':
+                # seurat_v3 is defined on RAW counts; X here is
+                # log-normalised, so counts come from the zarr layer.
+                z_hvg = zarr.open_group(dst_zarr, mode='r', zarr_format=2)
+                if ('layers' not in z_hvg
+                        or args.hvg_counts_layer not in z_hvg['layers']):
+                    raise RuntimeError(
+                        f"layers/{args.hvg_counts_layer} not in {dst_zarr}; "
+                        f"needed for --hvg_flavor seurat_v3")
+                X_hvg = read_elem(z_hvg[f'layers/{args.hvg_counts_layer}'])
+                del z_hvg
+                print(f"    read layers/{args.hvg_counts_layer}: "
+                      f"{X_hvg.shape}  nnz={X_hvg.nnz:,}  "
+                      f"dtype={X_hvg.dtype}", flush=True)
             else:
-                print(f"  X dtype={adata.X.dtype}", flush=True)
+                if args.solver in _ZARR_STREAM_SOLVERS or is_subset_run:
+                    raise RuntimeError(
+                        f"--hvg_flavor {args.hvg_flavor} needs X in RAM, but "
+                        f"this run never loads it. Use seurat_v3 (reads "
+                        f"layers/{args.hvg_counts_layer}) instead.")
+                X_hvg = adata.X
+
+            ad_hvg = ad.AnnData(X=X_hvg, var=var_load.copy())
+            if args.hvg_subsample and args.hvg_subsample < ad_hvg.n_obs:
+                _rs = np.random.default_rng(0).choice(
+                    ad_hvg.n_obs, size=args.hvg_subsample, replace=False)
+                ad_hvg = ad_hvg[np.sort(_rs)].copy()
+                print(f"    subsampled to {ad_hvg.n_obs:,} cells for HVG",
+                      flush=True)
+            sc.pp.highly_variable_genes(ad_hvg, n_top_genes=args.n_hvg_self,
+                                        flavor=args.hvg_flavor)
+            genes_self = ad_hvg.var_names[ad_hvg.var.highly_variable].tolist()
+            del ad_hvg, X_hvg; gc.collect()
+
+            hvg_path = f"{save_dir}/hvg_self_genes.txt"
+            with open(hvg_path, 'w') as _f:
+                _f.write('\n'.join(genes_self) + '\n')
+            _n_nbr_genes = len(var_load)
+            print(f"    {len(genes_self)} HVGs selected "
+                  f"({_fmt(time.time() - t_hvg)})", flush=True)
+            print(f"    first 15: {genes_self[:15]}", flush=True)
+            print(f"    -> {hvg_path}", flush=True)
+            print(f"    BANKSY matrix: {len(genes_self)} self + "
+                  f"{_n_nbr_genes} nbr = {len(genes_self) + _n_nbr_genes} "
+                  f"features (symmetric would be {2 * _n_nbr_genes})",
+                  flush=True)
 
         pca_kwargs = dict(
+            genes_self=genes_self,
+            genes_nbr=None,
             lambda_val=lambda_val,
             n_comps=args.n_comps,
             zscore=args.zscore,
@@ -691,13 +827,25 @@ if __name__ == '__main__':
             max_tile_nnz=args.max_tile_nnz,
             n_tiles=args.n_tiles,
             W_agf=W_agf,
+            subset_idx=subset_idx,
         )
         if use_zarr_stream:
-            pca_kwargs['input_zarr'] = dst_zarr
+            # A subset run streams the FULL X from src_zarr so that cells
+            # filtered out upstream still contribute their real expression
+            # to H0 (and |H1| under AGF).
+            pca_kwargs['input_zarr'] = src_zarr if is_subset_run else dst_zarr
 
         t_pca = time.time()
-        embeddings, ev, evr = run_banksy_pca(adata, W, **pca_kwargs)
-        del W; gc.collect()
+        embeddings, ev, evr = run_banksy_pca(adata_pca, W, **pca_kwargs)
+        _n_expect = len(subset_idx) if is_subset_run else len(adata)
+        if embeddings.shape[0] != _n_expect:
+            raise RuntimeError(
+                f"PCA returned {embeddings.shape[0]} rows, expected "
+                f"{_n_expect}")
+        del W, W_agf, pca_kwargs
+        if is_subset_run:
+            del adata_w, adata_pca
+        gc.collect()
         print(f"  PCA done  ({_fmt(time.time()-t_pca)})  "
               f"shape={embeddings.shape}", flush=True)
         print(f"  EVR[0:10]={np.round(evr[:10], 5)}", flush=True)
