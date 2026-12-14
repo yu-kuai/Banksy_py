@@ -31,6 +31,12 @@ Fixes vs the three scripts this replaces
   * neighbors_cluster graph skipped when --leiden_graph umap (was always built)
   * W saved only with explicit --save_w (build is now ~30-60s; default skip)
   * _build_W_from_sorted_fast is the default (fast=True in build_W_block)
+  * subset runs build W on the FULL object and then cut it, restoring the
+    behaviour of sc_dask_pipeline_post_pca_linop_zarr_h5ad_v2_subset.py.
+    Previously Phase 0 wrote a subset zarr, Phase 1 loaded it and Phase 2
+    built W on the subset alone, so the neighbour block described only
+    other subset cells; the subsequent W[subset_idx] then crashed with
+    IndexError because those indices are in full-object space.
 
 Usage
 -----
@@ -562,9 +568,56 @@ if __name__ == '__main__':
         obs_meta = read_elem(z_check['obs'])
         var_meta = read_elem(z_check['var'])
     else:
-        # Build W on full (or subset) adata
+        # Build W. For a SUBSET run this MUST happen on the FULL object and
+        # only then be cut to the subset rows/columns.
+        #
+        # WHY. BANKSY's neighbour block is the average expression of a cell's
+        # k spatial neighbours. Those neighbours are whatever is physically
+        # adjacent -- for an epithelial cell, that is stroma, immune and
+        # vessel cells. Build W on the subset alone and every neighbour
+        # vector instead describes the k nearest OTHER SUBSET cells, which
+        # inside a tumour nest is a different measurement, not a noisier
+        # version of the same one. Phase 0 writes a subset zarr and Phase 1
+        # loads it, so `adata` here holds only the subset; W is therefore
+        # built from a stub carrying the full object's spatial coords and
+        # sample labels, exactly as the predecessor script
+        # sc_dask_pipeline_post_pca_linop_zarr_h5ad_v2_subset.py did
+        # ("W computed on all cells - neighborhood preserved").
+        #
+        # build_W_block reads only obsm['spatial'] and obs[batch_key], never
+        # X, so the stub needs no expression matrix and costs ~1.6 GB for a
+        # 12.6M-cell object at k=15.
         t_w = time.time()
         w_path = f"{output_dir}/W_block.npz"
+        if is_subset_run:
+            print(f"  Subset run: building W on the FULL object from "
+                  f"{src_zarr}", flush=True)
+            _zf = zarr.open_group(src_zarr, mode='r', zarr_format=2)
+            _obs_full = read_elem(_zf['obs'])
+            if 'obsm' not in _zf or 'spatial' not in _zf['obsm']:
+                raise RuntimeError(
+                    f"--subset_indices needs obsm/spatial in {src_zarr} to "
+                    f"build the full-object W")
+            _spatial_full = read_elem(_zf['obsm/spatial'])
+            del _zf
+            if 'sample' not in _obs_full.columns:
+                _obs_full['sample'] = (_obs_full.index.str
+                                       .rsplit('_', n=1).str[-1])
+            adata_w = ad.AnnData(
+                X=sp.csr_matrix((len(_obs_full), 1), dtype=np.float32),
+                obs=_obs_full)
+            adata_w.obsm['spatial'] = _spatial_full
+            del _obs_full, _spatial_full; gc.collect()
+            if subset_idx.max() >= adata_w.n_obs:
+                raise IndexError(
+                    f"--subset_indices max {subset_idx.max():,} exceeds the "
+                    f"full object's {adata_w.n_obs:,} cells; the indices must "
+                    f"be in --input_dir coordinates")
+            print(f"  full-object W stub: {adata_w.n_obs:,} cells "
+                  f"(subset is {len(subset_idx):,})", flush=True)
+        else:
+            adata_w = adata
+
         if args.save_w and os.path.exists(w_path):
             print(f"  Loading W from {w_path} ...", flush=True)
             W = sp.load_npz(w_path)
@@ -577,7 +630,7 @@ if __name__ == '__main__':
                   f"shape={W.shape}  nnz={W.nnz}", flush=True)
         else:
             if args.use_agf:
-                W, W_agf = build_W_block(adata, batch_key='sample',
+                W, W_agf = build_W_block(adata_w, batch_key='sample',
                                          num_neighbours=args.num_neighbours,
                                          nbr_weight_decay=args.nbr_weight_decay,
                                          max_m=1,
@@ -592,7 +645,7 @@ if __name__ == '__main__':
                     print(f"  W0 saved → {w_path}", flush=True)
             else:
                 W_agf = None
-                W = build_W_block(adata, batch_key='sample',
+                W = build_W_block(adata_w, batch_key='sample',
                                   num_neighbours=args.num_neighbours,
                                   nbr_weight_decay=args.nbr_weight_decay)
                 print(f"  W built  ({_fmt(time.time()-t_w)})  "
@@ -601,11 +654,20 @@ if __name__ == '__main__':
                     sp.save_npz(w_path, W, compressed=False)
                     print(f"  W saved → {w_path}", flush=True)
 
-        # Subset W when --subset_indices provided (W was built on all cells
-        # above; now cut to just the subset rows/cols so PCA sees subset × subset)
+        # Cut the full-object W down to the subset rows/cols so PCA sees
+        # subset x subset. subset_idx is in FULL-object coordinates, which is
+        # the space W was just built in.
         if is_subset_run:
+            if adata_w is not adata:
+                del adata_w; gc.collect()
+            _n_before = W.shape[0]
             W = W[subset_idx][:, subset_idx].tocsr()
-            print(f"  W subset to {W.shape}", flush=True)
+            print(f"  W cut from {_n_before:,} to {W.shape[0]:,} cells "
+                  f"(nnz={W.nnz:,})", flush=True)
+            if W.shape[0] != len(subset_idx):
+                raise RuntimeError(
+                    f"W is {W.shape[0]} rows but the subset has "
+                    f"{len(subset_idx)} cells")
 
         # Dtype prep for X (not needed for zarr-stream solvers)
         if not use_zarr_stream:
